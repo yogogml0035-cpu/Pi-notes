@@ -1,161 +1,210 @@
-# 场景：指定工作目录 (A05)
+# A05 · 指定工作目录并隔离环境
 
-## 什么时候用
+> 适用 1.8.0 ｜ 何时读：要让会话跑在指定目录、按租户隔离资源与会话文件，或想知道 `cwd` 到底影响哪些东西 ｜ 核对来源：`docs/sdk.md`、`docs/environment-variables.md`、`dist/core/resource-loader.d.ts`、`dist/core/session-manager.d.ts`、`dist/core/agent-session-runtime.d.ts`、`dist/core/session-cwd.d.ts`、`src/core/resource-loader.ts`、`src/core/package-manager.ts`、`validation/src/10-scenario-a.test.ts`
 
-让 Agent 在**指定目录**下工作，而不是 Node 进程的 `process.cwd()`。典型场景：
+## 目标与常见误区
 
-- **操作另一个项目**：脚本运行在 `/tools/`，但要让 Agent 读改 `/projects/my-app/` 的代码
-- **Web 服务多租户**：每个请求一个 Agent，cwd 指向对应用户的项目目录
-- **隔离的工作区**：临时让 Agent 在 `/tmp/scratch/` 操作，不污染主项目
-- **测试 / 沙盒**：在临时目录复现 Agent 行为，避免改坏真实文件
+最常见的误解是把 `cwd` 当沙箱：它只是**相对路径的基准**和**项目资源 / 设置的发现根**。`read`、`write`、`edit`、`bash` 都能通过 `..` 或绝对路径离开它；真正的隔离要叠加工具白名单、进程或容器（见 [I04](I04-sandbox.md)）。
 
-**不适合本场景**：
-- 想让 Agent 操作**全局配置**（`~/.pi/agent/` 下的 SYSTEM.md / auth.json / skills）→ 那是 `agentDir`，见 [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md)
-- 想在运行时**动态切换 cwd**（对话中途换工作目录）→ 目前 SDK 无此能力，cwd 在 session 创建时一次定型，要换 cwd 只能重建 session
+另一个误解是 `cwd` 会改变 `process.cwd()`。不会：它是会话级参数，每个会话可以不同；宿主进程的当前目录保持不变。
 
-## 前置条件
+## `cwd` 影响什么
 
-1. **安装 SDK**：`npm install @earendil-works/pi-coding-agent@0.83.0`
-2. **确认目标目录存在**：SDK 不会创建目录，`bash` 工具执行时若 cwd 不存在会 throw `Working directory does not exist: <path>`（tools/bash.ts `fsAccess(cwd)` 检查后 throw）
-3. **使用绝对路径**（推荐）：传相对路径会相对**当前 `process.cwd()`** 解析（`resolvePath` 默认 baseDir 是 `process.cwd()`，见 paths.ts），容易意外指错位置
+| 面 | 行为 | 依据 |
+|---|---|---|
+| 项目设置 | 读 `<cwd>/.pi/settings.json`；项目不受信任时整份忽略 | `SettingsManager.create(cwd, agentDir)`；测试 `A05: project settings and project extensions are ignored unless the project is trusted` |
+| 项目资源 | 发现 `<cwd>/.pi/{extensions,skills,prompts,themes}`；**只有项目受信任时才加载** | `src/core/package-manager.ts` 的 `addAutoDiscoveredResources`；同上测试 |
+| 上下文文件 | 从 `cwd` 向上逐级找 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD`，并加 `agentDir` 下的同名文件；**不受项目信任影响** | `src/core/resource-loader.ts` 的 `loadProjectContextFiles`；测试 `A05: AGENTS.md in cwd is loaded even when the project is untrusted` |
+| 提示词 | `<cwd>` 节总是写入最终系统提示词 | `dist/core/system-prompt.d.ts`；测试 `A03: session.systemPrompt is the assembled prompt; the loader getter is only the custom source` |
+| 内置工具 | `read` / `write` / `edit` / `bash` 等的相对路径以 `cwd` 为基准 | `dist/core/tools/*.d.ts`；测试 `A05: cwd is the base for relative read and write paths` |
+| 会话文件 | 会话头记录 `cwd`；默认目录是 `<agentDir>/sessions/<编码后的 cwd>/` | `dist/core/session-manager.d.ts` 的 `SessionHeader.cwd`、`SessionManager.create(cwd, sessionDir?)` |
 
-## 涉及 SDK
+`agentDir` 是另一个维度：凭据、`models.json`、全局设置、全局扩展 / skills / 提示词 / 主题、会话根目录都在这里。默认是 `~/.pi/agent`，可用 `PI_CODING_AGENT_DIR` 改，或在每个组件上显式传 `agentDir`。
 
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `createAgentSession` 的 `cwd` 选项 | 指定 Agent 的工作根目录（影响范围见下表） | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
-| `SessionManager.inMemory(cwd)` / `SessionManager.create(cwd, ...)` | 会话管理器也持有 cwd，作为兜底来源 + 会话文件存储位置 | [sdk_doc/12-session-manager.md](../sdk_doc/12-session-manager.md) |
+## 每租户一套组件与状态的写法
 
-## cwd 影响哪些行为（★ 必读）
-
-**这是本场景最容易踩坑的地方**。你以为 `cwd` 只是"工具执行目录"——不止。SDK 内部至少 **7 处**吃 cwd：
-
-| 影响点 | 怎么用 cwd | 源码 |
-|--------|-----------|------|
-| **内置工具执行目录** | `bash` / `read` / `edit` / `write` 在此目录下读写和执行子进程 | tools/bash.ts（`spawn(…, { cwd })` 子进程在 cwd 执行） |
-| **`.pi/` 配置目录发现** | 从 `<cwd>/.pi/` 读 SYSTEM.md / APPEND_SYSTEM.md / settings.json / skills / prompts / themes / extensions | resource-loader.ts（`DefaultResourceLoader` 用 `join(cwd, CONFIG_DIR_NAME, …)` 发现 skills/prompts/themes/extensions + SYSTEM.md / APPEND_SYSTEM.md） |
-| **AGENTS.md / CLAUDE.md 向上递归查找** | 从 cwd 开始**逐级向上**找 AGENTS.md / CLAUDE.md，找到的全被注入 system prompt 的 `<project_context>` | resource-loader.ts（`loadProjectContextFiles` 从 cwd 逐级 `dirname` 向上，候选文件名见 `candidates`） |
-| **扩展加载上下文** | `loadExtensionsCached(paths, cwd, ...)` 把 cwd 传给扩展运行时 | resource-loader.ts（`DefaultResourceLoader.loadCurrentExtensionSet` 调 `loadExtensionsCached(paths, this.cwd, …)`） |
-| **会话文件存储目录** | 不显式传 sessionDir 时默认 `<agentDir>/sessions/<encoded-cwd>/`（编码方式：去掉前导路径分隔符，其余 `/`、`\`、`:` 替换为 `-`，两端加 `--`） | session-manager.ts（`getDefaultSessionDir` → `getDefaultSessionDirPath`） |
-| **项目级 settings 路径** | `<cwd>/.pi/settings.json` 优先级高于全局 settings | settings-manager.ts（`FileSettingsStorage` 构造时 `projectSettingsPath = join(cwd, CONFIG_DIR_NAME, "settings.json")`） |
-| **system prompt 的 `Current working directory` 字段** | LLM 每次调用都能看到这个目录（无法关闭，见 A03 的 prompt 组装） | system-prompt.ts（`buildSystemPrompt` 追加 `Current working directory: <cwd>`） |
-
-**含义**：cwd 不只是"Agent 在哪执行命令"，而是**整个项目上下文的根**。改 cwd 等于换项目环境。
-
-## 默认值与优先级（★ 易踩坑）
-
-`createAgentSession` 的 cwd 按以下顺序回填（sdk.ts `createAgentSession` 内 `resolvePath(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd())`）：
-
-```text
-options.cwd  →  options.sessionManager?.getCwd()  →  process.cwd()
-```
-
-**关键点**：
-
-- **传了 `cwd` 就忽略 `sessionManager.getCwd()`**——不是"两者一致才生效"。如果你给 sessionManager 传了 cwd A，又给 options 传了 cwd B，最终用 B，但 sessionManager 内部仍然记着 A（会话文件存在 A 对应的目录）。**这种不一致会导致会话恢复时找不到历史**。
-- **想"让 sessionManager 决定 cwd"**：不要传 `options.cwd`，只传 `sessionManager`。
-- **想"让 cwd 决定一切"**：传 `options.cwd`，并显式用相同路径初始化 sessionManager（下方示例）。
-
-## 实现思路
-
-1. 用**绝对路径**确定目标目录（避免相对 `process.cwd()` 的歧义）
-2. 确保目录**存在且可读写**（SDK 不创建目录）
-3. 调用 `createAgentSession({ cwd })`——SDK 会自动把 cwd 传给默认的 resourceLoader / sessionManager / settingsManager
-4. 如果**自定义了任何子组件**（resourceLoader / sessionManager / settingsManager），必须**显式传相同的 cwd**给它们（下方陷阱）
-5. 用 `try/finally` 包住 `session.dispose()`，和 A01 一致
-
-## 核心代码
-
-### 方式一：最简——只传 cwd（推荐）
-
-让 SDK 自己创建默认的 resourceLoader / sessionManager / settingsManager（它们会自动吃 cwd）：
+每个租户一个临时工作目录、一个临时 agent 目录、内存设置、内存会话、最小工具集。它隔离的是**组件与状态**（凭据文件、资源发现、会话存储），不是文件系统：下面的 `tools: ["read"]` 只是演示，`read` 能读进程用户可读的任意绝对路径，`cwd` 管不住它。租户之间要求强隔离时，只有进程 / 容器 / 独立挂载能做到（见 [I04](I04-sandbox.md)）。`tools: []` 约束的是模型能调用的工具，[D06](D06-protected-paths.md) 的 `operations` 级守卫约束的是被替换的那个工具，而扩展代码仍在同一个进程里：两者都是纵深防御，不是边界。
 
 ```ts
-import { createAgentSession } from "@earendil-works/pi-coding-agent";
-
-const targetPath = "/absolute/path/to/project";
-
-const { session } = await createAgentSession({
-  cwd: targetPath,
-});
-
-try {
-  await session.prompt("List files in the current directory.");
-} finally {
-  session.dispose();  // 必须释放：清理监听器、中止重试/压缩任务
-}
-```
-
-### 方式二：cwd + 内存会话（不持久化）
-
-如果你不想把会话写进磁盘（测试、Web 服务多租户场景），用 `SessionManager.inMemory(cwd)` **显式传相同 cwd**：
-
-```ts
-import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
-
-const targetPath = "/absolute/path/to/project";
-
-const { session } = await createAgentSession({
-  cwd: targetPath,
-  sessionManager: SessionManager.inMemory(targetPath),  // ★ 必须显式传相同 cwd
-});
-
-try {
-  await session.prompt("Hello!");
-} finally {
-  session.dispose();
-}
-```
-
-> **陷阱：`SessionManager.inMemory()` 不传 cwd 会默认 `process.cwd()`**（session-manager.ts `static inMemory(cwd: string = process.cwd(), …)`），与 `createAgentSession({ cwd })` **不同步**。虽然此时 options.cwd 优先级最高会覆盖回填，但 sessionManager 内部状态（如 `getCwd()`、会话头里的 cwd 字段）仍是 `process.cwd()`，下游依赖 sessionManager 的逻辑（如扩展读取 `context.sessionManager.getCwd()`）会拿到错的目录。**养成总是显式传 cwd 的习惯**。
-
-### 方式三：完全自定义（cwd 一致性是用户责任）
-
-一旦你**自己 new 了任何组件**（DefaultResourceLoader / SessionManager.create / SettingsManager.create），**SDK 不会替你把 cwd 回填进去**——你必须手动传。下面是 A03「自定义 ResourceLoader」+ A05「换 cwd」的完整组合：
-
-```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  getAgentDir,
   createAgentSession,
   DefaultResourceLoader,
+  ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-const targetPath = "/absolute/path/to/project";
-const agentDir = getAgentDir();
+const tenantDir = mkdtempSync(join(tmpdir(), "tenant-work-"));
+const agentDir = mkdtempSync(join(tmpdir(), "tenant-agent-"));
+const modelRuntime = await ModelRuntime.create({
+  authPath: join(agentDir, "auth.json"),
+  modelsPath: null,
+});
 
-// ★ 每一个组件都显式传相同的 cwd
-const settingsManager = SettingsManager.create(targetPath, agentDir);
-const sessionManager = SessionManager.inMemory(targetPath);
-const loader = new DefaultResourceLoader({
-  cwd: targetPath,
+declare const tenantApiKey: string;
+await modelRuntime.setRuntimeApiKey("anthropic", tenantApiKey);
+
+const model = modelRuntime.getModel("anthropic", "claude-sonnet-4-6");
+if (!model) throw new Error("model is not in the catalog");
+
+const settingsManager = SettingsManager.inMemory(
+  { cacheWarming: "off", defaultProjectTrust: "never" },
+  { projectTrusted: false },
+);
+
+const resourceLoader = new DefaultResourceLoader({
+  cwd: tenantDir,
   agentDir,
   settingsManager,
-  // ...其他 override
+  noExtensions: true,
+  noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
+  systemPromptOverride: () => "You are the tenant's support agent.",
+  appendSystemPromptOverride: () => [],
+  agentsFilesOverride: () => ({ agentsFiles: [] }),
 });
-await loader.reload();
+await resourceLoader.reload();
 
 const { session } = await createAgentSession({
-  cwd: targetPath,                  // ★ options.cwd 也要传（优先级最高）
-  resourceLoader: loader,
-  sessionManager,
+  cwd: tenantDir,
+  agentDir,
+  modelRuntime,
+  model,
+  resourceLoader,
   settingsManager,
+  tools: ["read"],
+  sessionManager: SessionManager.inMemory(tenantDir),
 });
-
-try {
-  await session.prompt("Refactor the entry file.");
-} finally {
-  session.dispose();
-}
+await session.bindExtensions({
+  mode: "print",
+  onError: (error) => console.error(error.event, error.error),
+});
 ```
 
-**源码**：用户传 `resourceLoader` 时 sdk.ts 不会回填 cwd，传 sessionManager / settingsManager 时同理。一致性完全由调用者负责。
+`tenantApiKey` 是这段里唯一必须替换的占位：换成从请求头或密钥管理里取到的值。`declare const` 只是让这个代码块能单独编译，照抄不改，运行时会报 `ReferenceError`。
 
-## 变体与延伸
+逐个开关的含义：
 
-- 同时加载目标项目的 `.pi/` 配置（扩展、skills、prompts） → 见 [场景 A06](A06-load-extensions.md)。**注意**：只要 cwd 正确，`.pi/` 自动被发现，无需额外参数
-- 多项目切换管理（不同 session 不同 cwd） → 见 [sdk_doc/12-session-manager.md](../sdk_doc/12-session-manager.md)
-- 项目级 Settings（`.pi/settings.json`） → 见 [场景 B02](B02-settings.md)
-- cwd 也决定 AGENTS.md / CLAUDE.md 的查找（向上递归） → 见 [场景 C03](C03-context-files.md)
-- 自定义 ResourceLoader 与 cwd 协作 → 见 [场景 A03](A03-system-prompt.md)
+| 选项 | 关掉什么 |
+|---|---|
+| `noExtensions` | `<agentDir>/extensions`、`<cwd>/.pi/extensions`、设置里的 `extensions` 与 packages 里的扩展；**不关** `additionalExtensionPaths`，**也不阻止包安装**（[I01](I01-pi-package.md)） |
+| `noSkills` | `<agentDir>/skills`、`<cwd>/.pi/skills`、`.agents/skills`、设置里的 skills |
+| `noPromptTemplates` | `<agentDir>/prompts`、`<cwd>/.pi/prompts`、设置里的 prompts |
+| `noThemes` | 主题目录；服务端一般不需要主题 |
+| `noContextFiles` | `AGENTS.md` 类上下文文件；`agentsFilesOverride: () => ({ agentsFiles: [] })` 是第二道保险 |
+| `systemPromptOverride` / `appendSystemPromptOverride` | 默认 pi 人设与磁盘上的 `SYSTEM.md` / `APPEND_SYSTEM.md` |
+
+`noExtensions` **不**阻止 `additionalExtensionPaths`，因为后者被视为调用方显式给出的临时路径（测试 `A06: extension files load from additionalExtensionPaths even with noExtensions`）。隔离时不要同时给它传路径。五个开关全开也不会跳过设置里 `packages` 的安装（[I01](I01-pi-package.md)）。
+
+## `PI_CODING_AGENT_DIR`
+
+`getAgentDir()` 每次调用都读环境变量，返回 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`（`config.ts`）。测试 `getAgentDir() reads PI_CODING_AGENT_DIR on every call, so it can be changed within a process` 确认了设置后立即生效：
+
+```ts
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+
+const agentDir = getAgentDir();
+console.log(agentDir);
+```
+
+两个注意点：
+
+- **它是进程级的全局开关。** `getAgentDir()` 每次调用都读取它（测试 `getAgentDir() reads PI_CODING_AGENT_DIR on every call, so it can be changed within a process`），进程内修改立即影响之后所有走默认路径的组件；不要用它区分租户，给每个会话显式传 `agentDir`。例外是 MCP 扩展默认的 `mcp.json` 与 OAuth 凭据库：它们读的就是 `getAgentDir()`，会话的 `agentDir` 管不到（见 [H08](H08-codemode-mcp.md)）。
+- **`SessionManager.create(cwd)` 的默认会话目录取自进程级的 `getAgentDir()`**（`PI_CODING_AGENT_DIR` 或 `~/.pi/agent`），这个静态方法没有 `agentDir` 参数。`createAgentSession` 会把它自己的 `agentDir` 传给默认会话管理器，所以走那条路不会落到家目录；直接调用静态方法时请自己传 `sessionDir`（[F01](F01-session-persistence.md)）。`PI_CODING_AGENT_SESSION_DIR` 只有 CLI 入口读取，SDK 不认。
+- **`cwd` 只展开 `~`，不解析符号链接。** `SessionManager.create(cwd)` 会展开开头的 `~`，但不会 `realpath`；会话头里记的是这个结果，默认会话目录又由它推出（测试 `SessionManager.create expands ~ in cwd but does not resolve symlinks`）。所以 `~` 和它的绝对路径是同一个会话分组，一个目录的符号链接别名和它的真实路径却是两个分组。传规范化后的绝对路径。
+
+## 运行中切换 cwd
+
+`AgentSession` 没有 `setCwd()`，`cwd` 是构造参数，运行中不可变。`dist/core/session-cwd.d.ts` 里的函数只处理"恢复的会话所记录的 cwd 已不存在"，不是切换 API。
+
+需要换目录时：
+
+- 新建一个 `AgentSession`（或新的 `AgentSessionRuntime`），传新 `cwd`；
+- 或 `runtime.switchSession(sessionPath, { cwdOverride })` / `runtime.importFromJsonl(path, cwdOverride)`，把已有会话文件挂到目标目录；`cwdOverride` 是给"会话头里的 cwd 不可用 / 想换根"用的，不是热切换当前会话。
+
+```ts
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+
+declare const modelRuntime: ModelRuntime;
+declare const model: Model<Api>;
+
+// 换目录就是新建一个会话：隔离参数与第一个会话一样成套给，只是根目录换成租户 b 的。
+const cwd = "/srv/tenants/b";
+const agentDir = "/srv/tenants/b/agent";
+const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
+const resourceLoader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
+  noExtensions: true,
+  noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
+});
+await resourceLoader.reload();
+
+const next = await createAgentSession({
+  cwd,
+  agentDir,
+  modelRuntime,
+  model,
+  resourceLoader,
+  sessionManager: SessionManager.inMemory(cwd),
+  settingsManager,
+});
+```
+
+多租户下不要复用同一个 `AgentSession` 换目录，也不要用 `process.chdir()`：后者是进程全局的，会同时改掉所有在途会话的相对路径。
+
+## 多租户的每会话组件
+
+| 组件 | 建议 | 原因 |
+|---|---|---|
+| `cwd` | 每租户一个独立目录 | 项目资源、上下文文件、相对工具路径都从这里出发 |
+| `agentDir` | 每租户一个独立目录 | 凭据、模型、设置、会话文件都在这里，共享等于共享身份 |
+| `SettingsManager` | `inMemory(..., { projectTrusted: false })` | 不读盘上的项目设置，也不会写回 |
+| `SessionManager` | `inMemory(cwd)` 或显式 `sessionDir` | 会话历史进你自己的存储；不落到共享家目录 |
+| `ModelRuntime` | 凭据不隔离时可共享；需要隔离时每租户一个 | 它持有 provider 与凭据状态；共享时 `setRuntimeApiKey` 会互相影响 |
+| `DefaultResourceLoader` | 每 `cwd` 一个，全部 `no*` 打开 | 资源发现按 `cwd` 绑定，不能跨租户复用 |
+| 工具 | `tools` 显式白名单 | 默认四件套含 `bash`，等于给租户宿主权限 |
+
+## 边界
+
+- 项目信任的判定、`project_trust` 事件、信任状态落盘：见 [B04](B04-project-trust.md)。这里只说明 `cwd` 与信任的交叉点。
+- 进程 / 容器级隔离、`bash` 的现实边界：见 [I04](I04-sandbox.md)。
+- 工具只能访问特定目录的包装：见 [D06](D06-protected-paths.md)；它只是纵深防御的一层。
+
+## 关键规则
+
+- **`cwd` 只约束相对路径**。绝对路径与 `..` 都能离开它；不要把它当沙箱。
+- **项目资源受信任控制，上下文文件不受**。不信任项目时 `.pi/extensions` 不会执行，但 `AGENTS.md` 仍会进入提示词；服务端要么把 `cwd` 指向空目录，要么显式 `noContextFiles`。
+- **`noExtensions` 不是"全关"**。`additionalExtensionPaths` 仍会加载；隔离时保持它为空。五个开关也都不管包安装。
+- **会话文件按 `cwd` 分组，凭据按 `agentDir` 分组**。多租户下这两个都必须每租户独立。
+- **换目录 = 换会话**。没有运行中 `setCwd()`；用新会话或 `switchSession` 的 `cwdOverride`。
+
+## 踩坑
+
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 用户仓库里的 `.pi/extensions` 被执行了 | `SettingsManager.create()` 默认信任 cwd | 用 `inMemory(..., { projectTrusted: false })`，见 [B04](B04-project-trust.md) |
+| 项目不受信任，`AGENTS.md` 还是进了提示词 | 上下文文件发现不检查项目信任 | `noContextFiles: true` + `agentsFilesOverride: () => ({ agentsFiles: [] })` |
+| 设了 `cwd`，`read` 仍能读系统文件 | 绝对路径不受 `cwd` 限制 | 工具层路径限制 + 进程隔离，见 [D06](D06-protected-paths.md)、[I04](I04-sandbox.md) |
+| 每个租户的会话文件混在一起 | 默认会话目录按 `agentDir` + `cwd` 分层；共享 `agentDir` 会把所有租户放进同一会话根 | 每租户独立 `agentDir`，或 `SessionManager.inMemory()` / 显式 `sessionDir` |
+| 运行中改 `cwd` 没效果 | `cwd` 是构造参数 | 新建会话；不要 `process.chdir()` |
+| 服务重启后会话打不开 | 会话头记录的 `cwd` 已删除 | 打开前检查 `MissingSessionCwdError`，用 `cwdOverride` 继续或分叉 |
+| 只想"关扩展"，结果 `additionalExtensionPaths` 还在加载 | `noExtensions` 不覆盖显式临时路径 | 隔离配置里不要传 `additionalExtensionPaths` |
+| 改了 `PI_CODING_AGENT_DIR` 之后，别的会话的目录也跟着变了 | 它是进程级全局变量，每次调用 `getAgentDir()` 都读取 | 不靠它隔离；每个会话显式传 `agentDir` |
+
+## 相关
+
+- 项目信任的完整语义：[B04](B04-project-trust.md)
+- 工具白名单与权限：[A04](A04-tool-whitelist.md) ｜ 路径限制：[D06](D06-protected-paths.md)
+- 进程 / 容器隔离：[I04](I04-sandbox.md)
+- 资源发现位置全表：[sdk_doc/08](../sdk_doc/08-resource-loader.md)

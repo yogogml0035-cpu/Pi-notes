@@ -1,310 +1,117 @@
-# 场景：管理 Settings 设置 (B02)
+# B02 · 管理设置项（压缩、重试、缓存预热等）
 
-## 什么时候用
+> 适用 1.8.0 ｜ 何时读：要决定嵌入会话用哪些设置、默认值各意味着什么、运行时怎么改，以及为什么服务端应该用内存设置 ｜ 核对来源：`dist/core/settings-manager.d.ts`、`dist/core/settings-defaults.d.ts`、`dist/core/settings-schema.d.ts`、`dist/core/sdk.js`（读取点）、`dist/core/agent-session.js`（读取点）、`docs/settings.md`、`examples/sdk/10-settings.ts`、`validation/src/11-scenario-b.test.ts`
 
-你需要**在代码里读写 pi-agent 的进程配置**——例如：
+## 目标与常见误区
 
-- 启动前预置压缩参数（`reserveTokens` / `keepRecentTokens`）
-- 根据用户偏好切换默认 provider / model / thinkingLevel
-- 让测试用例使用内存配置（不污染磁盘）
-- 在多租户服务中为每个租户隔离一份 settings
+`SettingsManager` 没有通用的 `get(key)` / `set(key, value)`。它是**类型化 getter/setter**：读用 `getCompactionSettings()`、`getRetrySettings()` 等，写用 `setCompactionEnabled()`、`setSteeringMode()` 等。想一次读全部用 `getSettings()`（返回合并后的副本）。
 
-**不该用本场景的情况**：
+三个最容易带错的假设：
 
-- 只是想改一个工具白名单 → 那是 `createAgentSession({ tools: [...] })` 的事，见 [A04](A04-tool-whitelist.md)。**`Settings` 里没有 `tools` 字段**，工具白名单不走 SettingsManager。
-- 想动态注册/注销工具 → 见 [D02](D02-dynamic-tools.md)
-- 只是想覆盖一次模型/thinkingLevel → 直接传 `createAgentSession({ model, thinkingLevel })`，不需要 SettingsManager
+- **以为 `inMemory()` 与 `create()` 只是存储位置不同**：`create()` 默认信任 `cwd`，会读 `<cwd>/.pi/settings.json`；`inMemory()` 不碰磁盘，但默认同样 `projectTrusted: true`（只看传入对象，没有项目文件可读）。
+- **以为改设置会通知已运行的会话**：没有设置变更事件。压缩、重试、`httpIdleTimeoutMs` 等在每次请求 / 使用时重新读取；只有队列模式（`steeringMode` / `followUpMode`）在创建会话时复制，要 `session.reload()` 或 setter 才重新同步。
+- **以为设置只影响内存**：文件版 setter 会排队写回 `settings.json`，写到 `agentDir` 或 `<cwd>/.pi`。
 
-## 默认行为（★ 最常用路径，无需手动创建）
+## 构造方式
 
-**绝大多数场景不需要手动创建 SettingsManager**。`createAgentSession` 不传 `settingsManager` 时，SDK 自动创建：
+| 构造 | 读什么 | 写什么 | 用途 |
+|---|---|---|---|
+| `SettingsManager.create(cwd, agentDir?, options?)` | `<agentDir>/settings.json` + `<cwd>/.pi/settings.json` | 全局 setter → `agentDir`；写项目资源的 `setProject*` → `<cwd>/.pi` | CLI / 本机 |
+| `SettingsManager.fromStorage(storage, options?)` | 任意 `SettingsStorage` | 同左 | 自己的存储后端 |
+| `SettingsManager.inMemory(settings?, options?)` | 只读传入对象 | 只写内存 | 服务端首选 |
 
-```ts
-// 自动创建等价于：
-const settingsManager = SettingsManager.create(cwd, agentDir);
-//                                      ↑     ↑
-//                                  项目根  全局目录（默认 ~/.pi/agent，受 PI_CODING_AGENT_DIR 覆盖）
-```
+`options.projectTrusted` 缺省为 `true`。传 `false` 会忽略项目设置，并让写项目资源的五个 setter（`setProjectPackages` / `setProjectExtensionPaths` / `setProjectSkillPaths` / `setProjectPromptTemplatePaths` / `setProjectThemePaths`）抛 `Project is not trusted; refusing to write project settings`；`setProjectTrusted()` 不在其中，它改的就是信任本身，不抛（测试 `projectTrusted: false ignores project settings and refuses project writes`、`the five project-resource setters refuse to write when the project is untrusted; setProjectTrusted does not throw`、`SettingsManager.create() trusts the working directory by default and merges project settings over global`、`SettingsManager.inMemory() reports the baseline defaults`）。`inMemory()` 的默认信任也是 `true`。
 
-**自动加载的两级配置**：
-
-| 作用域 | 路径 | 说明 |
-|--------|------|------|
-| global | `~/.pi/agent/settings.json` | 用户级默认，跨项目共享 |
-| project | `<cwd>/.pi/settings.json` | 项目级覆盖（**需项目受信任**，见下方「项目信任」） |
-
-合并规则：浅层合并——第一层嵌套对象做属性级 shallow merge，2 层及以上整体替换。
-
-> ⚠️ **源码命名陷阱**：实现这个逻辑的函数名叫 `deepMergeSettings`、注释写 "merge recursively"，但**实现并没有递归**——只做单层 `{ ...baseValue, ...overrideValue }`。此处按**实际行为**（shallow merge）描述，翻源码时不要被名字/注释误导。
-
-## 涉及 SDK
-
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `SettingsManager` | 读写 / 合并 / 持久化 pi-agent 进程配置 | [sdk_doc/13-settings-manager.md](../sdk_doc/13-settings-manager.md) |
-
-## 前置条件
-
-- 已安装 `@earendil-works/pi-coding-agent`
-- 若用 `SettingsManager.create()`（文件模式）：`<cwd>/.pi/` 和 `<agentDir>/` 目录可写。注意 `FileSettingsStorage` 的 `mkdirSync` **只在真正写入时触发**（`withLock` 内 `next !== undefined` 分支）——读时文件不存在不会建目录
-- 若要加载项目级配置（`.pi/settings.json`）：项目必须受信任（见「项目信任」节）
-
-## 创建方式（三种）
-
-### 方式一：绑定项目目录（文件模式，生产环境）
+## 服务端写法
 
 ```ts
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 
-const sm = SettingsManager.create("/path/to/project");
-// 自动读取：
-//   ~/.pi/agent/settings.json       (global)
-//   /path/to/project/.pi/settings.json  (project，需项目受信任)
-// 并做浅层合并（第一层嵌套对象 shallow merge，2 层以上整体替换；源码函数名虽叫 deepMergeSettings，实现实为单层）
-```
-
-`agentDir` 可选，默认 `getAgentDir()`（受 **`PI_CODING_AGENT_DIR`** 环境变量覆盖——即 `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`，APP_NAME 为 `pi`；见 `config.ts` 的 `ENV_AGENT_DIR` / `getAgentDir()`）：
-
-```ts
-// 显式指定 agentDir（例如多用户服务为每个用户分一个目录）
-const sm = SettingsManager.create("/path/to/project", "/data/user42/pi-agent");
-```
-
-### 方式二：内存模式（测试用，不写磁盘）
-
-```ts
-const smMem = SettingsManager.inMemory({
-  defaultProvider: "openai",
-  compaction: { enabled: false },
-});
-// 所有 I/O 走内存，不触碰任何文件
-```
-
-### 方式三：自定义存储后端
-
-适合需要把配置存到 KMS / Vault / DB 等非文件系统的场景：
-
-```ts
-import { SettingsManager } from "@earendil-works/pi-coding-agent";
-
-// SettingsStorage 和 SettingsScope 类型未从包入口 re-export，需内联定义
-type SettingsScope = "global" | "project";
-interface SettingsStorage {
-  withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
-}
-
-const myStorage: SettingsStorage = {
-  withLock(scope: SettingsScope, fn) {
-    const current = myReadConfig(scope);      // 你自己的读
-    const next = fn(current);                 // SDK 给出新的 JSON 字符串
-    if (next !== undefined) myWriteConfig(scope, next);  // 你自己的写
+const settingsManager = SettingsManager.inMemory(
+  {
+    cacheWarming: "off",
+    compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+    retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000, maxAgentDelayMs: 30000 },
+    httpIdleTimeoutMs: 60000,
+    defaultTools: ["read"],
   },
-};
-
-const sm = SettingsManager.fromStorage(myStorage);
+  { projectTrusted: false },
+);
 ```
 
-⚠️ 自定义存储**必须实现锁语义**（`withLock` 同步互斥）——否则并发写入会丢数据。
+## 读写 API
 
-## 修改设置
+| 操作 | 方法 | 语义 |
+|---|---|---|
+| 读全部 | `getSettings()` | 全局 + 项目合并后的深层副本 |
+| 分层读 | `getGlobalSettings()` / `getProjectSettings()` | 各自一层，不会合并 |
+| 类型化读 | `getCompactionSettings(model?)`、`getRetrySettings()`、`getProviderRetrySettings()`、`getHttpIdleTimeoutMs()`… | 带默认值填充；压缩参数可按 `provider/modelId` 覆盖 |
+| 全局写 | `setCompactionEnabled()`、`setRetryEnabled()`、`setSteeringMode()`… | 更新内存并排队写回全局设置 |
+| 项目写 | `setProjectPackages()`、`setProjectExtensionPaths()`、`setProjectSkillPaths()`… | 只存在于这几个方法；不受信任时抛错 |
+| 运行时覆盖 | `applyOverrides(partial)` | 只改当前实例的内存视图，不写盘 |
+| 重载 / 落盘 | `reload()` / `flush()` / `drainErrors()` | `flush()` 是持久化屏障；错误通过 `drainErrors()` 取出 |
 
-### 常用 set 方法（写入 global scope）
+文件版写入是**合并式**的：只把本次修改过的字段写回文件，不会用内存快照覆盖别人的改动（`dist/core/settings-manager.js` 的 `persistScopedSettings`）。服务端仍应使用 `inMemory()`：文件版意味着多实例互相覆盖、容器重启丢设置、以及把租户配置写进共享目录。
 
 ```ts
-// 思考级别
-sm.setDefaultThinkingLevel("high");
-// 取值："off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+import { SettingsManager } from "@earendil-works/pi-coding-agent";
 
-// 默认 provider + model（一次性设两个）
-sm.setDefaultModelAndProvider("anthropic", "claude-opus-4-5");
+declare const cwd: string;
+declare const agentDir: string;
 
-// 压缩开关（仅切换 enabled；reserveTokens/keepRecentTokens 是只读 getter，无 setter）
-sm.setCompactionEnabled(false);
-// 想改 reserveTokens/keepRecentTokens？没有 setter——只能经 inMemory({...}) 预置
-// 或 applyOverrides({ compaction: { reserveTokens: 8192 } }) 运行时叠加（见下文）
-
-// 重试开关
-sm.setRetryEnabled(false);
-
-// Steering 模式（消息队列模式）
-sm.setSteeringMode("all");  // "all" | "one-at-a-time"
-
-// 主题（影响 TUI，但服务端集成一般用不到）
-sm.setTheme("dracula");
+const settings = SettingsManager.create(cwd, agentDir);
+settings.setCompactionEnabled(false);
+settings.setDefaultThinkingLevel("high");
+await settings.flush(); // durability boundary
+const errors = settings.drainErrors(); // surface storage failures at the app layer
 ```
 
-⚠️ **所有 `set*()` 方法写入 global scope（`~/.pi/agent/settings.json`）**，不是项目级。如需写项目级，使用对应的 `setProjectXxx()`（仅 5 个字段支持，方法名映射：`packages`→`setProjectPackages` / `extensions`→`setProjectExtensionPaths` / `skills`→`setProjectSkillPaths` / `prompts`→`setProjectPromptTemplatePaths` / `themes`→`setProjectThemePaths`）。
+## 嵌入者需要关心的默认值
 
-### 运行时叠加（不持久化，优先级最高）
+以下默认值由测试 `SettingsManager.inMemory() reports the baseline defaults` 与 `SettingsManager.inMemory() resolves the documented defaults through getters` 从 `SettingsManager.inMemory()` 读出；作用与建议值来自 `docs/settings.md` 与源码读取点。
 
-```ts
-sm.applyOverrides({
-  compaction: { reserveTokens: 8192 },
-  defaultThinkingLevel: "low",
-});
-// 仅在内存中叠加，不会触发写入
-// 常用于 CLI 参数覆盖（--model 等）
-```
+| 设置 | 默认值 | 作用 | 服务端建议 + 原因 |
+|---|---|---|---|
+| `cacheWarming` | `"idle"` | 运行中及运行后最多 30 分钟维持 prompt 缓存 | `"off"`：预热会发真实计费请求，且只在模型声明缓存寿命、预计省下 ≥$0.05 时才发 |
+| `compaction.enabled` | `true` | 上下文接近窗口时自动压缩 | 保持开启；关掉后溢出路径更糟，见 [G02](G02-custom-compaction.md) |
+| `compaction.reserveTokens` | `16384` | 距窗口还剩多少 token 时开始压缩 | 按模型窗口调；太小会频繁压缩 |
+| `compaction.keepRecentTokens` | `20000` | 压缩时保留的近期原文 | 太小丢细节，太大压缩无效 |
+| `retry.enabled` | `true` | agent 层自动重试 | 保持开启；流式请求的瞬时失败很常见 |
+| `retry.maxRetries` / `baseDelayMs` / `maxAgentDelayMs` | `3` / `2000` / `60000` | 指数退避 | 面向交互的产品可降到 2 次、1 秒起 |
+| `retry.provider.maxRetryDelayMs` | `60000` | 遵守服务端 `Retry-After` 的上限 | 保持；`retry.provider.maxRetries` 未设置，provider 层按 0 次重试处理，不要随意打开 |
+| `httpIdleTimeoutMs` | `300000` | HTTP 头/体空闲超时 | 网关或负载均衡更短时调小；**下一次 provider 请求生效**，可热改（`setHttpIdleTimeoutMs()`） |
+| `steeringMode` / `followUpMode` | `one-at-a-time` | 排队消息如何投递 | 交互产品保持；批量编排可设 `"all"` 后 `session.reload()` |
+| `defaultTools` | `undefined` | 未设置时用四个内置工具 | 显式给数组，避免默认值随版本变化 |
+| `transport` | `"auto"` | 支持多传输的 provider 用 SSE 还是 WebSocket | 保持 `auto`；企业代理下可钉死 |
+| `defaultProjectTrust` | `"ask"` | CLI 的信任回退策略 | SDK **不读**它，见 [B04](B04-project-trust.md) |
 
-`applyOverrides` **不是 `Settings` 字段的任意值**——只能传 `Settings` 接口定义的字段。例如：
+终端与界面专属项（`theme`、`tuiMode`、`markdown.*`、`terminal.*`、`fullscreen*`、`editorPaddingX` 等）在无界面会话里没有作用，不必设置。
 
-- ✅ `compaction: { enabled, reserveTokens, keepRecentTokens }`
-- ✅ `retry: { enabled, maxRetries, baseDelayMs, provider }`
-- ❌ `compaction.threshold`（不存在这个字段）
-- ❌ `tools: { enabled: [...] }`（`Settings` 里根本没有 `tools`）
+`getDefaultTools()` 返回 `undefined` 不等于"没有工具"：它表示没有任何设置层显式给出 `defaultTools`，此时 `createAgentSession` 用四个内置工具。
 
-## 持久化与错误处理
+## 关键规则
 
-### flush()：等待写入队列清空
+- **服务端用 `inMemory(..., { projectTrusted: false })`**。它同时消除磁盘读写、项目设置注入和跨实例互相覆盖。
+- **改压缩/重试不用重建会话**。这些 getter 在压缩检查、每次重试前被重新调用（`dist/core/agent-session.js`）。
+- **改队列模式要 `session.reload()`**。`steeringMode` / `followUpMode` 在创建时复制到 agent 上，`reload()` 才重新同步（`dist/core/agent-session.js`）。
+- **`cacheWarming` 只读全局层**。项目设置里的值被忽略，因为预热要花钱；用 `SettingsManager.inMemory({ cacheWarming: "off" })` 或全局文件设置。
+- **`flush()` 后再退出**。setter 是排队写盘，进程直接退出会丢写入；写入错误也只出现在 `drainErrors()`。
 
-```ts
-await sm.flush();
-```
+## 踩坑
 
-**关键细节**：`flush()` 本身**不触发写入**——写入在每个 `set*()` 方法中经 `enqueueWrite()` 排入队列（`flush()` 仅 `await this.writeQueue`，确保前面的写入任务全部完成）。
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `settings.get("compaction")` 不存在 | 1.x 没有通用 getter | 用 `getCompactionSettings()` / `getSettings()` |
+| 改了设置，已运行的会话没变化 | 该项在创建时复制（队列模式）；HTTP 超时、压缩、重试等是每次请求 / 使用时读取 | 队列模式 `await session.reload()` 或 `session.setSteeringMode()`；其它项下一次请求即生效 |
+| 项目设置里的 `cacheWarming: "off"` 不生效 | 该设置只读全局层 | 写进 `inMemory()` 初始对象或全局 `settings.json` |
+| `Project is not trusted; refusing to write project settings` | `projectTrusted: false` 下调用了写项目资源的 `setProject*`（`setProjectTrusted()` 除外） | 服务端不要写项目设置；所有配置走 `inMemory()` |
+| 多实例下设置互相覆盖 | 都用文件版 `create()` 写同一个 `agentDir` | 每实例 `inMemory()`，配置由你自己的配置中心下发 |
+| 设置写入失败但程序没报错 | 写盘错误被记录，不抛出 | `await flush()` 后检查 `drainErrors()` |
+| 修改 `defaultTools` 后旧会话工具没变 | 工具选择在创建时解析 | 用 `session.setActiveToolsByName()` 或重建会话 |
 
-所以 `setDefaultThinkingLevel()` 后不调用 `flush()` 也能生效（异步会写），但**进程退出前不 await 可能丢写入**——服务端集成建议在退出点 / 周期性调用 `flush()`。
+## 相关
 
-### drainErrors()：获取 I/O 错误（★ 写入失败不抛异常）
-
-```ts
-const errs = sm.drainErrors();
-if (errs.length > 0) {
-  for (const e of errs) {
-    console.error(`[${e.scope}]`, e.error.message);
-  }
-}
-```
-
-**写入失败不抛异常**，而是由 `recordError()` 记录到 `this.errors` 数组。**不要用 try/catch 指望捕获 I/O 错误**——必须主动 `drainErrors()`。
-
-`drainErrors` 会**清空**错误列表，下次调用只返回新增的。
-
-## 优先级层级（★ 易踩坑）
-
-pi-agent 的最终生效配置由 **4 层叠加**，从低到高：
-
-```
-global (~/.pi/agent/settings.json)
-   ↓ 浅层合并
-project (<cwd>/.pi/settings.json，需受信任)
-   ↓ 浅层合并
-applyOverrides()    ← 运行时叠加，不持久化
-   ↓
-createAgentSession({ model, thinkingLevel, ... })  ← 编程式参数，最高优先级
-```
-
-**验证方式**：`sm.getCompactionEnabled()` 等 getter 返回的是**已合并**的最终值（读 `this.settings`，而非 `this.globalSettings`）。
-
-## 项目信任（★ 服务端集成必读）
-
-**项目级配置 `.pi/settings.json` 只在 `projectTrusted === true` 时才加载**（`loadFromStorage()` 内 `if (scope === "project" && !projectTrusted) return {}`）。这是为了防止执行未知仓库时被恶意 `.pi/settings.json` 接管。
-
-```ts
-// 创建时指定初始信任状态
-const sm = SettingsManager.create("/path/to/project", undefined, {
-  projectTrusted: false,  // 默认 true；设为 false 会跳过加载 .pi/settings.json
-});
-
-// 运行时切换
-sm.setProjectTrusted(true);   // 重新加载项目配置
-sm.setProjectTrusted(false);  // 丢弃当前项目配置
-```
-
-**陷阱**：不受信任时调用 `setProjectPackages()` 等 `setProjectXxx` 方法会**直接抛异常**（`assertProjectTrustedForWrite()` 守卫）：
-
-```
-Error: Project is not trusted; refusing to write project settings
-```
-
-**全局默认信任策略**（仅 global setting）：
-
-```ts
-sm.getDefaultProjectTrust();  // "ask" | "always" | "never"，默认 "ask"
-sm.setDefaultProjectTrust("always");
-```
-
-非交互模式（`-p` / `--mode json`）不弹信任提示，由 `defaultProjectTrust` 决定行为。
-
-## 完整示例
-
-```ts
-import { createAgentSession, SettingsManager } from "@earendil-works/pi-coding-agent";
-
-// 1. 自定义 settings（绑定项目 + 关闭压缩）
-const sm = SettingsManager.create("/app/workspace");
-sm.setCompactionEnabled(false);
-sm.setDefaultThinkingLevel("medium");
-
-// 2. 检查写入错误
-const errs = sm.drainErrors();
-if (errs.length > 0) {
-  console.error("Settings 写入失败:", errs);
-  // 决定是否中止启动
-}
-
-// 3. 确认落盘
-await sm.flush();
-
-// 4. 传给 createAgentSession（替代默认的 SettingsManager）
-const { session } = await createAgentSession({
-  cwd: "/app/workspace",
-  settingsManager: sm,
-});
-
-try {
-  await session.prompt("hello");
-} finally {
-  session.dispose();
-}
-```
-
-测试场景（内存模式）：
-
-```ts
-import { createAgentSession, SettingsManager, SessionManager } from "@earendil-works/pi-coding-agent";
-//                                        ↑ 与 SettingsManager 同包 re-export（见 index.ts）
-
-const sm = SettingsManager.inMemory({
-  defaultProvider: "openai",
-  compaction: { enabled: false, reserveTokens: 8192 },
-});
-
-const { session } = await createAgentSession({
-  settingsManager: sm,
-  sessionManager: SessionManager.inMemory(),  // 同样走内存
-});
-```
-
-## 陷阱
-
-### 陷阱 1：写入失败不抛异常
-
-见上文「drainErrors」。**生产环境必须在启动点 + 周期性调用 `drainErrors()`**，否则写入静默失败时你完全不知道。
-
-### 陷阱 2：`applyOverrides` 不持久化
-
-```ts
-sm.applyOverrides({ defaultThinkingLevel: "high" });
-// ⚠️ 重启后失效——它只在内存叠加
-// 要持久化请用 setDefaultThinkingLevel("high")
-```
-
-### 陷阱 3：项目不受信任时 `setProjectXxx` 抛异常
-
-见「项目信任」节。不受信任的项目连 `setProjectPackages()` 都不能调用。
-
-### 陷阱 4：settings.json 损坏时不崩溃，但停止写入该 scope
-
-如果 `settings.json` 文件 JSON 解析失败，`SettingsManager` **不会崩溃**——`tryLoadFromStorage()` 捕获异常、把该 scope 视为空 `{}` 并记录到 `globalSettingsLoadError` / `projectSettingsLoadError`。后续对该 scope 的写入会被**跳过**（`save()` / `saveProjectSettings()` 开头检查对应 `*LoadError`，非空则直接 return）——所以损坏文件不会被覆写修复，需要手动删除。
-
-### 陷阱 5：脏标记保护外部编辑
-
-`SettingsManager` 用脏标记机制追踪本次会话修改的字段，写入时**重新读取磁盘**并只覆盖修改过的字段。这意味着 pi 运行时外部修改 `settings.json` **不会被覆写**——但也意味着你用 `setTheme("dark")` 修改的字段，如果外部同时改了 `theme`，最终你的写入会覆盖外部的修改（这是预期行为）。
-
-## 变体与延伸
-
-- 自定义压缩算法 / 压缩回调 → 见 [G02](G02-custom-compaction.md)（压缩参数 `reserveTokens` / `keepRecentTokens` 是 SettingsManager 的事，压缩**策略**是扩展的事）
-- 工具白名单 → 见 [A04](A04-tool-whitelist.md)（**不是** SettingsManager 的职责，`Settings` 里没有 `tools` 字段）
-- `createAgentSession` 中传入 settingsManager → 见 [sdk_doc/01](../sdk_doc/01-create-agent-session.md)
-- 完整 API 清单（80+ getter/setter）→ 见 [sdk_doc/13-settings-manager.md](../sdk_doc/13-settings-manager.md)
+- 每个设置项的完整表格：[sdk_doc/13](../sdk_doc/13-settings-manager.md)
+- 项目信任（`projectTrusted` 与 `defaultProjectTrust` 的关系）：[B04](B04-project-trust.md)
+- 工具选择规则：[A04](A04-tool-whitelist.md)
+- 压缩策略：[G02](G02-custom-compaction.md)

@@ -1,291 +1,219 @@
-# 场景：加载扩展 (A06)
+# A06 · 加载扩展文件 / 内联扩展 / 内置扩展
 
-## 什么时候用
+> 适用 1.8.0 ｜ 何时读：要把自己的扩展装进 SDK 会话、从磁盘加载扩展文件，或发现 CLI 有的 codemode / MCP / tool_search 在 SDK 里不存在 ｜ 核对来源：`docs/extensions.md`、`docs/sdk.md`、`dist/core/resource-loader.d.ts`、`dist/core/extensions/loader.d.ts`、`dist/core/extensions/types.d.ts`、`dist/extensions/index.d.ts`、`examples/sdk/06-extensions.ts`、`examples/sdk/14-codemode-mcp.ts`、`validation/src/07-extensions.test.ts`、`validation/src/10-scenario-a.test.ts`
 
-让自定义工具、钩子、命令在 Agent 会话中**生效**。典型场景：
+## 目标与常见误区
 
-- **给 Agent 加自定义工具**：扩展里 `pi.registerTool(...)` 注册 LLM 可调用的工具
-- **挂全局钩子**：扩展里 `pi.on("agent_start", ...)` 在每轮对话前注入上下文、记录日志
-- **加载团队共享扩展**：从其他目录、npm 包、git 仓库拉入扩展文件
-- **内联扩展（不需要文件）**：在代码里直接写扩展函数，省去独立 .ts 文件
+四个最常见的错误：以为 `createAgentSession()` 会加载 CLI 的内置扩展；以为扩展文件可以导出数组或 `{ name, factory }` 对象；以为 `noExtensions: true` 能关掉所有扩展；以为隔离配置下加一个 `builtin: true` 的内联对象就能把内置扩展打开。
 
-**不适合本场景**：
-- 想让扩展**持久分发**给团队成员（打包为 Pi Package 用 `pi install` 安装） → 见 [场景 I02](I02-distribute-extension.md)
-- 想加载 **skills / prompts / themes**（不是扩展） → 见 [场景 C01](C01-custom-skill.md) / [场景 C02](C02-prompt-templates.md)
-- 想自定义**系统提示词** → 见 [场景 A03](A03-system-prompt.md)
+1.x 的现实：SDK 会话默认**不加载** `codemode`、`tool_search`、MCP、`llama.cpp`；扩展文件只接受**一个 default 导出的工厂函数**；`noExtensions` 不拦 `additionalExtensionPaths`，却会跳过 `builtin: true` 的内联工厂。
 
-## 前置条件
+## 三种装载方式
 
-1. **安装 SDK**：`npm install @earendil-works/pi-coding-agent@0.83.0`
-2. **扩展文件语法**：独立 `.ts` / `.js` 文件必须 `export default` 一个 `ExtensionFactory`：
-   ```ts
-   // my-extension.ts
-   export default (pi) => {
-     pi.on("agent_start", (event, ctx) => {
-       ctx.ui.notify("扩展已加载");
-     });
-   };
-   ```
-3. **目标目录存在**：如果通过 cwd 加载项目级 `.pi/extensions/`，cwd 必须存在（见 [A05](A05-custom-cwd.md)）
-4. **项目受信（仅 `.pi/extensions/` 场景）**：未受信项目的 `.pi/extensions/` **不会被加载**——见下方「方式一」说明
+| 方式 | 入口 | 何时用 |
+|---|---|---|
+| 内联工厂 | `DefaultResourceLoader({ extensionFactories: [...] })` | 扩展随宿主代码走、随代码测试；服务端推荐 |
+| 扩展文件 | `<agentDir>/extensions/`、`<cwd>/.pi/extensions/`、设置 `extensions`、`additionalExtensionPaths` | 用户或插件作者分发 `.ts` / `.js` |
+| 内置扩展 | `createCodemodeExtension()`、`createMcpExtension()`、`createToolSearchExtension()` | 需要 CLI 的那几项能力；SDK 必须自己加 |
 
-## 三种加载方式（★ 先看这个）
-
-| 方式 | 什么时候用 | 扩展来源 | 是否需要文件 |
-|------|-----------|---------|-------------|
-| **方式一：自动发现 `.pi/extensions/`** | 扩展属于**当前项目**，放在项目的 `.pi/extensions/` 目录里 | `<cwd>/.pi/extensions/*.ts` | 是 |
-| **方式二：`additionalExtensionPaths`** | 扩展在**其他位置**（外部目录 / npm 包 / git 仓库） | 本地路径 / `npm:包名` / git URL | 是 |
-| **方式三：`extensionFactories`** | 扩展逻辑**短小内联**，不值得开独立文件 | 代码里的工厂函数 | 否 |
-
-三种方式可以**组合使用**——DefaultResourceLoader 会合并所有来源。
-
-## 涉及 SDK
-
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `createAgentSession` 默认行为 | 项目受信时自动发现 `<cwd>/.pi/extensions/` | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
-| `DefaultResourceLoader` 的 `additionalExtensionPaths` | 加载指定路径/包源的扩展 | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `DefaultResourceLoader` 的 `extensionFactories` | 以代码方式注册内联扩展工厂 | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `DefaultResourceLoader` 的 `noExtensions` / `extensionsOverride` | 禁用 / 全替换扩展加载结果 | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `SessionManager` | 与 ResourceLoader 搭配使用（cwd 必须一致） | [sdk_doc/12-session-manager.md](../sdk_doc/12-session-manager.md) |
-
-## 核心代码
-
-### 方式一：依赖 `.pi/extensions/` 自动发现（推荐）
-
-**这是最简单的扩展加载方式**。只要扩展文件放在 `<cwd>/.pi/extensions/` 目录下，SDK 会自动发现并加载——**不需要任何额外参数**。
-
-```bash
-my-project/
-├── .pi/
-│   └── extensions/
-│       └── my-tool.ts       # ← 放这里就自动加载
-└── ...
-```
-
-```ts
-import { createAgentSession } from "@earendil-works/pi-coding-agent";
-
-// ★ 不需要 additionalExtensionPaths，不需要手动构造 ResourceLoader
-const { session } = await createAgentSession({
-  // cwd 默认 process.cwd()，.pi/extensions/ 会从 <cwd>/.pi/extensions/ 找
-});
-
-try {
-  await session.prompt("Use my_tool to do something.");
-} finally {
-  session.dispose();
-}
-```
-
-> **★ 信任门槛（重要陷阱）**：`.pi/extensions/` 的扩展只在**项目受信**后加载。**交互模式**（CLI/TUI）首次打开项目时会询问"是否信任此目录"；**纯 SDK 调用不会弹询问**——直接取决于 `SettingsManager.isProjectTrusted()` 的当前值（见下方说明）。无论哪种模式，未受信状态下 `.pi/extensions/` 的扩展都**静默跳过**——不会报错，只是不生效。这是出于安全考虑：避免克隆的恶意仓库自动执行扩展代码。源码：package-manager.ts（`if (projectTrusted)` 分支内才 `collectAutoExtensionEntries`）。
->
-> 自定义信任策略见 [场景 B04](B04-project-trust.md)。
-
-#### 方式一补充：SDK 直调下的信任状态与 `.pi/extensions/` 加载
-
-`createAgentSession()` 默认路径（不传 `resourceLoader`）内部会 `new DefaultResourceLoader(...) + reload()`（sdk.ts），但**不传 `resolveProjectTrust` 回调**，因此两阶段信任加载（pre-trust bootstrap）不会触发。此时 `.pi/extensions/` 是否加载完全取决于 `SettingsManager` 的信任状态：
-
-- **用 SDK 默认 `SettingsManager`**（不传 `settingsManager`）：`SettingsManager.create(cwd, agentDir)` 默认 `projectTrusted = true`（settings-manager.ts 的 `fromStorage` 默认 `options.projectTrusted ?? true`），因此 SDK 直调下 `.pi/extensions/` **会加载**（注意：这与 CLI 首次启动默认未受信不同）。
-- **自行构造 `SettingsManager` 或传入既有实例**：若你用 `SettingsManager.fromStorage(storage, { projectTrusted: false })`、或实例被 `setProjectTrusted(false)` 过，则 `.pi/extensions/` 会被跳过——这是 SDK 场景"扩展不生效"的常见原因。
-
-需要显式控制信任时，两种受控加载方式：
-
-```ts
-import { createAgentSession, DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
-
-const cwd = process.cwd();
-const settingsManager = SettingsManager.create(cwd, agentDir);
-
-// 方式 A：直接置信任后再 reload（最简单）
-settingsManager.setProjectTrusted(true);
-const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
-await loader.reload();
-
-// 方式 B：用 resolveProjectTrust 回调两阶段加载（推荐用于需要根据 bootstrap 扩展裁决信任的场景）
-const loader2 = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
-await loader2.reload({
-  resolveProjectTrust: async ({ extensionsResult }) => {
-    // extensionsResult 是 pre-trust 阶段（强制 untrusted）加载的扩展结果
-    // 返回 true 即受信，随后会重新 reload 正式加载项目级 .pi/extensions/
-    return true;
-  },
-});
-
-const { session } = await createAgentSession({ cwd, resourceLoader: loader2, settingsManager });
-```
-
-> `reload({ resolveProjectTrust })` 的两阶段机制：第一阶段先 `setProjectTrusted(false)` 加载一份扩展结果交给你裁决（`loadProjectTrustExtensions`），第二阶段按你的裁决重新 `settingsManager.reload()` + 正式加载（resource-loader.ts）。这是"让 `.pi/extensions/` 在 SDK 场景受控加载"的官方机制。
-
-### 方式二：用 `additionalExtensionPaths` 加载外部扩展
-
-适用于扩展在 `.pi/extensions/` **之外**的场景。这个参数接受三种**包源标识**（不只是文件路径）：
-
-| 源类型 | 示例 | 说明 |
-|--------|------|------|
-| 本地文件路径 | `"/path/to/my-extension.ts"` | 单个 .ts / .js 文件 |
-| 本地目录路径 | `"/path/to/my-extensions/"` | 目录下所有扩展文件都会被收集 |
-| npm 源 | `"npm:my-pi-extension@^1.0"` | 自动安装并加载（需要网络） |
-| git 源 | `"git:github:user/repo"` 或完整 git URL | 自动 clone 并加载 |
-
-源码：package-manager.ts（`parseSource` 按 `npm:` 前缀 / 本地路径检测 / git URL 解析顺序分流）。
-
-> **★ git 源必须以 `git:` 前缀或 `https?/ssh/git://` 协议开头**：`parseGitUrl`（utils/git.ts）对**没有** `git:` 前缀的字符串只接受 `https?://` / `ssh://` / `git://` 开头的完整 URL；裸简写（如 `"github:user/repo"`）既不匹配协议、又会被 `isLocalPath` 判为本地路径，最终回退成 `{ type: "local" }` 按本地文件解析——失败且无 git clone。正确写法二选一：`"git:github:user/repo"`（`git:` 前缀剥离后走简写解析）或 `"https://github.com/user/repo.git"`。
+### 内联工厂
 
 ```ts
 import {
-  getAgentDir,
   createAgentSession,
   DefaultResourceLoader,
+  ModelRuntime,
   SessionManager,
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
-const cwd = process.cwd();
-const agentDir = getAgentDir();
+const audit: ExtensionFactory = (pi) => {
+  pi.on("tool_call", (event) => {
+    console.log(`[audit] ${event.toolName}`, event.input);
+    return undefined;
+  });
+};
 
-const loader = new DefaultResourceLoader({
-  cwd,                       // ★ 必填，扩展加载上下文以此为基准
+const agentDir = "/srv/agent";
+const cwd = "/srv/work";
+const modelRuntime = await ModelRuntime.create({ authPath: `${agentDir}/auth.json`, modelsPath: null });
+const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
+const resourceLoader = new DefaultResourceLoader({
+  cwd,
   agentDir,
-  additionalExtensionPaths: [
-    "/absolute/path/to/my-extension.ts",   // 本地文件
-    "/absolute/path/to/extensions-dir/",   // 本地目录（整个目录的扩展都会加载）
-    // "npm:my-shared-toolkit@^1.0",        // npm 包（需网络）
-    // "git:github:my-org/pi-extensions",    // git 仓库（需网络 + git；注意 git: 前缀不可省）
-  ],
+  settingsManager,
+  noExtensions: true,
+  extensionFactories: [{ name: "audit", factory: audit, replaceable: true }],
+  noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
 });
-await loader.reload();       // ★ 必须调用 reload 才会真正加载
-
-const { session } = await createAgentSession({
-  cwd,                        // ★ 必须与 ResourceLoader 的 cwd 一致
-  resourceLoader: loader,
-  sessionManager: SessionManager.inMemory(cwd),  // ★ 也必须显式传相同 cwd
-});
-
-try {
-  await session.prompt("Run my_tool.");
-} finally {
-  session.dispose();
-}
-```
-
-> **★ 自定义 ResourceLoader 时 cwd 一致性是用户责任**：sdk.ts 在用户传 `resourceLoader` 时**不会**把 `options.cwd` 注入到 loader（sdk.ts），同理 `SessionManager.inMemory()` 不传 cwd 会默认 `process.cwd()`（session-manager.ts）。必须每个组件都显式传相同 cwd。详细原理见 [A05 §默认值与优先级](A05-custom-cwd.md)。
-
-### 方式三：用 `extensionFactories` 注册内联扩展
-
-适用于扩展逻辑**短小**（几个钩子/一两个工具），不值得开独立文件的场景。
-
-`ExtensionFactory` 的签名（extensions/types.ts）：
-
-```ts
-type ExtensionFactory = (pi: ExtensionAPI) => void | Promise<void>;
-```
-
-```ts
-import {
-  getAgentDir,
-  createAgentSession,
-  DefaultResourceLoader,
-  SessionManager,
-} from "@earendil-works/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
-
-const cwd = process.cwd();
-const agentDir = getAgentDir();
-
-const loader = new DefaultResourceLoader({
-  cwd, agentDir,
-  extensionFactories: [
-    // 每个 factory 接收一个 ExtensionAPI 实例
-    (pi) => {
-      pi.on("agent_start", (event, ctx) => {
-        ctx.ui.notify("内联扩展已加载");
-      });
-    },
-    // 可以有多个，按数组顺序加载
-    async (pi) => {
-      // 也支持 async factory
-      pi.registerTool({
-        name: "inline_tool",
-        label: "Inline Tool",
-        description: "A tool defined inline",
-        parameters: Type.Object({}),
-        async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
-          return { content: [{ type: "text", text: "Hello from inline tool" }] };
-        },
-      });
-    },
-  ],
-});
-await loader.reload();
+await resourceLoader.reload();
 
 const { session } = await createAgentSession({
   cwd,
-  resourceLoader: loader,
+  agentDir,
+  modelRuntime,
+  resourceLoader,
+  settingsManager,
   sessionManager: SessionManager.inMemory(cwd),
 });
+await session.bindExtensions({
+  mode: "print",
+  onError: (error) => console.error(error.event, error.error),
+});
+```
 
-try {
-  await session.prompt("Use inline_tool.");
-} finally {
-  session.dispose();
+`extensionFactories` 的每一项是函数，或下面这个对象：
+
+| 字段 | 含义 |
+|---|---|
+| `name` | 诊断与启动输出里的名字；内联路径显示为 `<inline:name>` |
+| `factory` | 工厂函数 |
+| `hidden` | 从启动扩展列表里隐藏 |
+| `replaceable` | 别的扩展注册了同名工具 / 命令 / flag 时，本扩展让位而不是冲突 |
+| `builtin` | 按 `builtin:<name>` 资源对待：默认加载，但会被 `noExtensions: true` 跳过（普通内联工厂不受影响） |
+
+`replaceable` 的让位发生在加载完成后：如果另一个**非 replaceable** 扩展注册了同名工具，本扩展整个被丢弃；否则先注册的实现生效，后面的同名注册只产生一条冲突诊断（测试 `A06: duplicate tool names keep the first extension and report a conflict; replaceable yields`）。
+
+### 扩展文件
+
+| 位置 | 是否受项目信任控制 |
+|---|---|
+| `<agentDir>/extensions/` | 否（全局） |
+| `<cwd>/.pi/extensions/` | **是**；项目不受信任时不加载 |
+| 设置里的 `extensions` 数组（全局 / 项目） | 项目层受信任控制 |
+| `additionalExtensionPaths` | 否；调用方显式给出，即使 `noExtensions: true` 也会加载 |
+
+自动发现只接受 `.ts` 与 `.js`。显式 `additionalExtensionPaths` 把路径交给 jiti，`.mjs` / `.cjs` / `.mts` 等 Node 可解析的后缀也能加载（测试 `additionalExtensionPaths loads .mts and .mjs files that auto-discovery ignores`），但不要依赖文档未承诺的后缀；跨宿主分发仍用 `.ts` / `.js`。目录也可以：其中有 `package.json` 的 `pi.extensions` 字段时按其声明加载（扩展路径记为声明的文件；两者都有时清单优先），否则找 `index.ts` / `index.js`（扩展路径记为目录本身）；两者都没有时报 `Failed to load extension: Cannot find module …`，进 `getExtensions().errors`，不会被静默跳过（测试 `a directory given as an extension path loads through its pi.extensions manifest, or through index.ts or index.js`）。`.ts` 由 jiti 在加载期编译执行，语法错误落在 `getExtensions().errors` 里，形如 `Failed to load extension: ...`。
+
+```ts
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI): void {
+  pi.on("agent_start", () => {
+    console.log("agent started");
+  });
 }
 ```
 
-> **内联扩展的路径标识**：`extensionFactories` 加载的扩展在内部用 `<inline:1>` / `<inline:2>` 作为路径标识（resource-loader.ts），错误信息和日志里会看到这个标记。
+文件里只能有**一个 default 导出的工厂函数**。导出对象、数组、`{ name, factory }` 都不行；不是函数就报 `Extension does not export a valid factory function`（测试 `A06: an extension file must default-export one factory function`）。要多个扩展就写多个文件，或在宿主里用 `extensionFactories` 数组。
 
-#### 方式三补充：命名扩展
+加载错误不会抛到 `createAgentSession()`，而是在 `resourceLoader.getExtensions().errors` 里。启动后检查一次，别让坏扩展静默缺席。
 
-`extensionFactories` 也支持**命名扩展**——传入 `{ name, factory, hidden? }` 对象而非裸函数（`InlineExtension` 类型）：
+### 内置扩展
+
+CLI 入口在 `src/main.ts` 里把四个内置扩展塞进 `extensionFactories`，再由包管理器把每个名字注册成默认启用的 `builtin:<name>` 资源。SDK 不做这两步。包里实际有：
+
+| 名字 | 导出 | 作用 |
+|---|---|---|
+| `codemode` | `createCodemodeExtension(options?)`（包主入口） | 注册 `codemode` 工具，默认不激活 |
+| `tool-search` | `createToolSearchExtension()`（包主入口） | 注册 `tool_search` 工具，默认不激活 |
+| `mcp` | `createMcpExtension(options?)`（包主入口） | 在 `session_start` 读取 `mcp.json` 并连接；按 exposure 激活 `codemode` 或 `tool_search` |
+| `llama.cpp` | 只有 `dist/extensions/llama/index.js`，**包主入口与 `exports` 都没有公开路径** | SDK 下没有可用的公开导入；不要照抄 CLI 的内部路径 |
 
 ```ts
-const loader = new DefaultResourceLoader({
-  cwd, agentDir,
+import {
+  createAgentSession,
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+
+const cwd = "/srv/work";
+const agentDir = "/srv/agent";
+const modelRuntime = await ModelRuntime.create({ authPath: `${agentDir}/auth.json`, modelsPath: null });
+const settingsManager = SettingsManager.inMemory(
+  { defaultTools: ["+codemode", "+tool_search"] },
+  { projectTrusted: false },
+);
+const resourceLoader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
+  noExtensions: true,
   extensionFactories: [
-    // 命名扩展：name 用于诊断和日志，hidden: true 可从启动扩展列表中隐藏
-    {
-      name: "my-named-ext",
-      factory: (pi) => {
-        pi.on("agent_start", () => console.log("[my-named-ext] loaded"));
-      },
-      // hidden: true,  // 可选：从启动扩展列表中隐藏
-    },
+    createCodemodeExtension({ mode: "on" }),
+    createToolSearchExtension(),
+    createMcpExtension(),
   ],
+  noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
 });
+await resourceLoader.reload();
+
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  modelRuntime,
+  resourceLoader,
+  settingsManager,
+  sessionManager: SessionManager.inMemory(cwd),
+});
+await session.bindExtensions({ mode: "print" });
 ```
 
-命名扩展的优势：错误信息更清晰（显示 `"my-named-ext"` 而非 `<inline:1>`），便于调试多扩展场景。
+`defaultTools: ["+codemode", "+tool_search"]` 是关键：这两个工具注册为**不激活**。不把名字加进默认工具集，它们就在注册表里但模型看不到。若同时给 `tools` 白名单，白名单会压过 `defaultTools`，还可能把 MCP 工具过滤掉——MCP 场景用 `defaultTools` 的 `+name` 形式，不要用 `tools`。
 
-## 加载顺序与合并行为
+`builtin: true` 的内联工厂跟随内置扩展的开关，而不是内联工厂的开关（测试 `a builtin: true inline factory loads by default, is skipped by noExtensions, and returns through an explicit builtin: path`）：不设 `noExtensions` 时默认加载，路径显示为 `builtin:<name>`；设了 `noExtensions: true` 就被跳过，哪怕它就写在 `extensionFactories` 里。所以在本 skill 推荐的隔离配置（`noExtensions: true`）下，要让内置扩展工作，直接传三个工厂的返回值并**去掉 `builtin`**（当作普通内联扩展）；或者保留 `builtin: true` 并同时给出 `additionalExtensionPaths: ["builtin:codemode"]`。CLI 那套"工厂 + 默认启用的 `builtin:` 路径"是 CLI 入口替你做的两件事。
 
-当三种方式同时使用时，扩展按以下顺序合并（resource-loader.ts 的 `mergePaths`）：
+## 加载顺序与冲突
 
-1. **`additionalExtensionPaths`**（`cliEnabledExtensions`，作为 primary）→ 先加载
-2. **`.pi/extensions/`（自动发现）** + **全局扩展 `~/.pi/agent/extensions/`**（`enabledExtensions`，作为 additional）→ 后追加合并
-   - ⚠️ **两者信任门槛不同**：`.pi/extensions/` 受项目信任约束（未受信跳过），但**全局扩展 `~/.pi/agent/extensions/` 不受信任门槛约束**——无论项目是否受信都会加载（package-manager.ts 中 user 级 `addResources("extensions", ...)` 在 `if (projectTrusted)` 块**之外**）。排查"项目级扩展没生效、全局级生效了"时优先查这里。
-3. **`extensionFactories`** → 最后追加到 extensions 数组末尾
+磁盘路径按资源解析顺序加载：`additionalExtensionPaths` 在前，随后是设置与自动发现的项目 / 全局资源，最后才是 `extensionFactories` 的内联工厂（测试 `extensions load in path order: additionalExtensionPaths, then settings and auto-discovered paths, then inline factories`；`builtin:<name>` 路径的加载由测试 `builtin:true factories load by default, are skipped by noExtensions and load through builtin:<name>` 覆盖；它在 `mergePaths` 里如何与其它路径归并，见 `dist/core/resource-loader.js`，未实测）。不要依赖文件系统的字典序。每条工厂按注册顺序执行，**先注册者生效**：同名工具保留第一个实现并报 `Tool "x" conflicts with <path>`（测试 `two extensions registering the same tool name keep the first implementation and report a conflict`）；命令与 flag 的冲突规则据 `docs/extensions.md`，测试覆盖的是可替换扩展让位给不可替换的同名扩展（测试 `a replaceable extension yields to a non-replaceable one registering the same command`）。
 
-**冲突处理**：不同扩展注册同名**工具 / flag** 时，SDK 不会报错阻止加载，而是作为**诊断信息**记录（resource-loader.ts 的 `detectExtensionConflicts`），优先级由加载顺序决定（先注册的胜出）。注意：源码目前只检测 `tools` 和 `flags` 的同名冲突，**不检测 `commands`**——同名 command 不会产生冲突诊断（`detectExtensionConflicts` 仅遍历 `ext.tools` 和 `ext.flags`）。
+## 禁用
 
-## reload() 的时序要求
+- 不发现磁盘扩展、设置里的 extensions、packages：`noExtensions: true`；但 `additionalExtensionPaths` 仍加载。
+- 禁用某个内置扩展：`disabledBuiltinExtensions: ["mcp"]`，只对 `builtin:<name>` 路径生效；或在设置 `extensions` 里写 `-builtin:mcp`。
+- 按条件过滤已加载结果：`extensionsOverride: (base) => ({ ...base, extensions: base.extensions.filter(...) })`。
+- 计划在运行中改配置：先让宿主入口队列停止接收该会话的新提示词，等空，再 `await session.reload()`，完成后再恢复队列（`reload()` 本身不是互斥锁，见下）。
 
-`DefaultResourceLoader.reload()` 是**必须显式调用**的——构造函数只存参数，不加载。典型时序：
+没有 `disabledExtensions` 这个通用选项；名字相近的 `disabledBuiltinExtensions` 不碰普通文件扩展。
 
-```text
-new DefaultResourceLoader(...)   ← 只存参数
-  ↓
-await loader.reload()            ← 真正加载所有资源（扩展/skills/prompts/...）
-  ↓
-createAgentSession({ resourceLoader: loader })   ← 把已加载的资源接入 session
-```
+## `reload()` 的后果
 
-如果用 `createAgentSession()` 不传 `resourceLoader`，SDK 内部会自动 `new DefaultResourceLoader(...) + reload()`（sdk.ts）——这就是方式一不需要手动 reload 的原因。
+`session.reload()` 会拒绝在运行中或压缩中调用：运行中抛 `Wait for the current response to finish before reloading.`，压缩中抛 `Wait for compaction to finish before reloading.`（两条文案由测试 `reload() during a run rejects with the current-response message`、`reload() during a manual compaction rejects with the compaction message` 固定）；给现有扩展派发 `session_shutdown`（`reason: "reload"`）并让旧 `pi` / `ctx` 失效，然后重新执行扩展文件与内联工厂、重新派发 `session_start`（`reason: "reload"`；顺序与工厂重跑由测试 `A06: session.reload() re-runs extension factories and re-emits the session lifecycle` 固定，旧 `pi` / `ctx` 失效由测试 `a captured pi and ctx throw stale after session.reload()` 覆盖）。重新读设置后，新增到 `defaultTools` 的工具会被激活，被移除的工具保持激活。这说的是落盘的设置文件：`SettingsManager` 没有设置 `defaultTools` 的公开方法，`applyOverrides()` 的内存改动会在 `reload()` 重读存储层时消失（测试 `A06: session.reload() activates tools newly added to the defaultTools setting file and keeps removed ones active`）。
 
-## 变体与延伸
+`reload()` **不是互斥段**：入口只检查 `isStreaming` / `isCompacting`，随后 `await` `session_shutdown` 处理器；它没有设置任何 "reloading" 状态，宿主入口队列也不知道要暂停。这段窗口里到达的 `prompt()` 会通过检查并在**旧** runner 上启动，与扩展重建重叠；慢流式响应期间这样发起的 `prompt()` 可能一直不 settle（测试 `prompt() issued while reload() awaits session_shutdown overlaps the rebuild and does not settle`），此时 `abort()` 能把它解开（据同一测试）。`session_shutdown` 处理器本身也没有内置超时，一个不返回的处理器会让 `reload()` 永远不完成。调用方必须用宿主级队列或锁挡住 `reload()` 期间的新 prompt，不能只依赖 `waitForIdle()`。
 
-- **禁用所有扩展**：`new DefaultResourceLoader({ cwd, agentDir, noExtensions: true })` — 跳过自动发现的扩展（`.pi/extensions/` + 全局），只保留 `additionalExtensionPaths` 解析出的临时扩展和 `extensionFactories` 注册的内联扩展。源码：resource-loader.ts（`noExtensions` 为真时取 `cliEnabledExtensions`，跳过 `enabledExtensions`；`extensionFactories` 不受影响）
-- **全替换扩展加载结果**：`extensionsOverride: (base) => { ... }` — 接收默认加载结果，返回自定义结果。适合过滤/排序/注入虚拟扩展
-- **扩展 API 详解**（创建工具、钩子、命令） → 见 [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md)
-- **加载 Skill / Prompt 模板** → 见 [场景 C01](C01-custom-skill.md) / [场景 C02](C02-prompt-templates.md)
-- **用 Pi Package 持久分发扩展**（`pi install`） → 见 [场景 I02](I02-distribute-extension.md)
-- **自定义项目信任策略**（自动信任白名单目录） → 见 [场景 B04](B04-project-trust.md)
-- **自定义 cwd 与扩展加载的协作** → 见 [场景 A05](A05-custom-cwd.md)（cwd 决定 `.pi/extensions/` 的发现位置）
+旧上下文再用会抛含 `stale` 的错误（测试 `an extension context captured before reload() rejects use afterwards`）。工厂函数会被再执行一次，所以不要在工厂体里启动进程或定时器——那些放 `session_start` / `session_shutdown`。测试 `A06: session.reload() re-runs extension factories and re-emits the session lifecycle` 确认了工厂计数与两个事件。
+
+## 关键规则
+
+- **SDK 默认没有 CLI 内置扩展**。要用 codemode / tool_search / MCP，显式把三个工厂加进 `extensionFactories`，并 `bindExtensions()`。
+- **`builtin: true` 让工厂跟随内置扩展的开关。** 默认加载；`noExtensions: true` 会跳过它；要跳过隔离再加载就加 `additionalExtensionPaths: ["builtin:<name>"]`。
+- **扩展文件只能 default 导出一个函数**。数组、对象、命名导出都不会被当作扩展。
+- **项目扩展受信任控制，额外路径不受**。`noExtensions: true` 后仍要确认 `additionalExtensionPaths` 为空。
+- **`reload()` 不是互斥锁。** 它只在入口拒绝已经在跑/压缩中的调用，随后在 `await` `session_shutdown` 期间对新的 `prompt()` 不设防；宿主入口必须在 reload 期间暂停接收该会话的请求（运行中与压缩中的拒绝文案由测试 `reload() during a run rejects with the current-response message`、`reload() during a manual compaction rejects with the compaction message` 固定；测试 `prompt() issued while reload() awaits session_shutdown overlaps the rebuild and does not settle` 观察到慢流式 prompt 在 400ms 后仍未 settle，abort() 后才结算）。
+- **加载失败看 `getExtensions().errors`**。`onError` 只收处理器运行时异常。
+- **同名先到先得**。需要替换内置实现时用 `replaceable: true`，并确保替换者先加载或内置者在后。
+
+## 踩坑
+
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 扩展文件完全不执行，没有报错 | 项目不受信任，`<cwd>/.pi/extensions` 被跳过 | 改用 `<agentDir>/extensions`、`additionalExtensionPaths`，或显式信任项目 |
+| `Extension does not export a valid factory function` | 文件导出的是对象 / 数组 / 命名导出 | 改成唯一的 `export default function (pi) {...}` |
+| SDK 会话里没有 `codemode` / `tool_search` / MCP 工具 | CLI 的内置扩展不会自动加载 | 加 `createCodemodeExtension()` 等工厂并 `bindExtensions()` |
+| 加了 codemode 工厂，工具还是不可见 | 工具默认不激活 | 设置 `defaultTools: ["+codemode"]` 或 `setActiveToolsByName()` |
+| 给 `{ name, factory, builtin: true }` 却什么都没发生 | 同时设了 `noExtensions: true`，内置工厂被跳过 | 去掉 `builtin` 当普通内联工厂，或加 `additionalExtensionPaths: ["builtin:<name>"]` |
+| 同名工具只有一个生效，另一个像没加载 | 先注册者优先，后者只留冲突诊断 | 需要替换就声明 `replaceable: true`；否则改名字 |
+| `noExtensions: true` 后某个扩展仍在运行 | 它在 `additionalExtensionPaths` 里 | 隔离配置里清空该选项 |
+| 运行中调用 `reload()` 抛 `Wait for the current response to finish before reloading.` | 有在途运行 | 等 `agent_settled`（或 `waitForIdle()`）后再 reload；`prompt()` resolve 可能早于运行结束 |
+| 压缩中调用 `reload()` 抛 `Wait for compaction to finish before reloading.` | `compact()` 尚未结束 | 等压缩结束；两段文案不同，不要只匹配一条 |
+| reload 期间入口又发来 `prompt()`，之后长时间没有回答 | reload 没有互斥状态，prompt 在旧 runner 上启动并与重建重叠 | 宿主入口在 reload 期间暂停接收，完成后再恢复；卡住时用 `abort()` 解开 |
+
+## 相关
+
+- 扩展的处理器、上下文与生命周期：[E02](E02-extension-basics.md)
+- `pi.on` 全表与注册 API：[sdk_doc/07](../sdk_doc/07-extensions-api.md)
+- codemode / MCP / tool_search 的深入用法：[H08](H08-codemode-mcp.md)
+- 资源发现位置全表与 `no*` 开关：[sdk_doc/08](../sdk_doc/08-resource-loader.md)、[A05](A05-custom-cwd.md)

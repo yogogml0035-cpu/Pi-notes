@@ -1,330 +1,320 @@
-# 06 - 工具系统 (Tools)
+# 06 · 工具定义与内置工具速查
 
-`@earendil-works/pi-coding-agent` 导出完整工具系统，支持使用内置工具（read / bash / edit / write / grep / find / ls）和注册自定义工具。
+> 适用 1.8.0 ｜ 何时读：要写 `ToolDefinition`、查 `exposure` / 激活 / `ctx.executeTool` 的规则、或确认某个内置工具的选项与权限 ｜ 核对来源：`dist/core/extensions/types.d.ts`（`ToolDefinition`、`ToolExposure`）、`dist/core/tools/index.d.ts`、`dist/core/tools/*.d.ts`、`dist/core/sdk.d.ts`、`dist/index.d.ts`、`pi-agent-core/dist/types.d.ts`、`pi-ai/dist/types.d.ts`、`dist/core/extensions/loader.js`、`validation/src/21-sdk-model-tools.test.ts`、`validation/src/28-tools-edge-cases.test.ts`
 
-**什么时候需要自定义工具**：内置工具覆盖的是通用 coding 操作（读写文件、跑命令）。当你要让 agent 调用你的业务能力——查数据库、调内部服务、读特定索引、操作私有 API——时，就需要 `customTools`。不用的话 agent 只能通过 bash 绕路（如 `curl` 内部接口、写临时脚本），既慢又容易出错，还把敏感凭据暴露进 shell 历史；而一个封装好的 customTool 可以在 `execute` 内部安全地取凭据、做参数校验、返回结构化结果。
+## 目录
 
-## 内置工具一览
+- [目标与常见误区](#目标与常见误区)
+- [类型关系](#类型关系)
+- [ToolDefinition 字段全表](#tooldefinition-字段全表)
+- [execute() 的参数与返回值](#execute-的参数与返回值)
+- [exposure 与激活](#exposure-与激活)
+- [内置工具工厂](#内置工具工厂)
+- [工具选择规则](#工具选择规则)
+- [运行时切换](#运行时切换)
+- [关键规则](#关键规则)
+- [踩坑](#踩坑)
+- [相关](#相关)
 
-| 工具名 | 功能 | 所属类别 |
-|--------|------|----------|
-| `read` | 读取文件内容 | coding / readonly |
-| `bash` | 执行 shell 命令 | coding |
-| `edit` | 精确字符串替换编辑 | coding |
-| `write` | 写入/覆盖文件 | coding |
-| `grep` | 基于 ripgrep 的内容搜索 | readonly |
-| `find` | 文件 glob 匹配搜索 | readonly |
-| `ls` | 列出目录内容 | readonly |
+## 目标与常见误区
 
-## 工厂函数
+pi 里有三个容易混淆的"工具"类型，服务端代码最常带错的假设是把它们当成同一个：
 
-这些是 SDK 导出的工具工厂函数，可接受自定义 cwd 和选项：
+- **`ToolDefinition`**（`dist/core/extensions/types.d.ts`）是**注册形态**：扩展的 `pi.registerTool()` 和 `createAgentSession({ customTools })` 收它。带 `label`、`execute`、`exposure`、`promptSnippet` 等宿主元数据。
+- **`Tool`**（`pi-ai/dist/types.d.ts`）是**模型请求里的声明**：只有 `name` / `description` / `parameters` / `constrainedSampling`。模型从未见过 `label` 或 `execute`。
+- **`AgentTool`**（`pi-agent-core/dist/types.d.ts`）是**运行时形态**：`Tool` 加上 `label`、四参数的 `execute`、`executionMode` 等。内置工厂的 `createXTool()` 返回它，`createXToolDefinition()` 返回注册形态。
 
-```ts
-import {
-  createReadTool, createBashTool, createEditTool, createWriteTool,
-  createGrepTool, createFindTool, createLsTool,
-  createCodingTools,      // [read, bash, edit, write]
-  createReadOnlyTools,    // [read, grep, find, ls]
-} from "@earendil-works/pi-coding-agent";
-```
+第二个常见错误是把工具**对象**塞进 `tools`。`tools` 是名字（或 `*` 模式）数组，工具对象只能走 `customTools` 或 `pi.registerTool()`。第三个：宿主代码里的 `Type` 来自 `typebox`，不是 `@earendil-works/pi-ai`。
 
-所有单工具工厂共享模式：`createXxxTool(cwd: string, options?: XxxToolOptions)`。
+## 类型关系
 
-除了单工具工厂和已列出的 `createCodingTools` / `createReadOnlyTools`，SDK 还导出以下批量工厂（`core/tools/index.ts`）：
-
-| 函数 | 返回类型 | 说明 |
-|------|---------|------|
-| `createCodingToolDefinitions(cwd, options?)` | `ToolDefinition[]` | coding 类定义数组（read, bash, edit, write），返回原始定义而非 AgentTool 实例 |
-| `createReadOnlyToolDefinitions(cwd, options?)` | `ToolDefinition[]` | readonly 类定义数组（read, grep, find, ls） |
-| `createAllToolDefinitions(cwd, options?)` | `Record<ToolName, ToolDefinition>` | 全部 7 个工具的原始定义，以 Record 形式返回 |
-| `createAllTools(cwd, options?)` | `Record<ToolName, Tool>` | 全部 7 个工具的 AgentTool 实例，以 Record 形式返回 |
-
-`createXxxToolDefinitions` 系列适用于需要拿到 `ToolDefinition` 对象（如传入 `customTools` 或进一步包装）的场景；`createXxxTools` 系列返回的是已实例化的 `AgentTool` 对象。
-
-## 在会话中注册自定义工具
-
-> ⚠️ **typebox 需手动安装**：下方示例中的 `Type`（用于描述工具参数 schema）来自 [`typebox`](https://www.npmjs.com/package/typebox) 包。它是 `pi-coding-agent` 的**直接运行时依赖**（`dependencies` 中，版本 1.3.7），但 npm/pnpm 不会把它提升（hoist）到你项目顶层 `node_modules`，直接 `import { Type } from "typebox"` 会报 `Cannot find package 'typebox'`。需在自己的项目里显式安装（版本与 SDK 内置一致即可，如 `^1.3.x`）：
->
-> ```bash
-> npm install typebox
-> ```
-
-有两种方式注册自定义工具：
-
-### 方式一：通过 `createAgentSession()` 的 `customTools` 参数
+| 类型 | 定义位置 | 关系与用途 |
+|---|---|---|
+| `ToolDefinition<TParams, TDetails, TState>` | `dist/core/extensions/types.d.ts` | 注册单位；`execute` 五参数、返回 `AgentToolResult<TDetails>` |
+| `Tool<TParameters>` | `pi-ai/dist/types.d.ts` | 模型可调用的声明；`parameters` 是 JSON Schema（TypeBox 也是） |
+| `AgentTool<TParams, TDetails>` | `pi-agent-core/dist/types.d.ts` | `Tool` + `label` + 四参数 `execute` + `prepareArguments` / `outputSchema` / `executionMode` / `replay` |
+| `TypeBoxAgentTool<TParams, TDetails>` | `dist/core/tools/tool-definition-wrapper.d.ts` | 内置工厂 `createXTool()` 的返回：`AgentTool` 但 `execute` / `prepareArguments` 用 TypeBox 推导 |
+| `AgentToolResult<T>` | `pi-agent-core/dist/types.d.ts` | `execute` 的返回值；见下节字段 |
+| `ToolResultMessage<TDetails>` | `pi-ai/dist/types.d.ts` | 落进会话的 toolResult 消息；`details` 必须是 JSON 兼容值 |
+| `ToolExposure` | `dist/core/extensions/types.d.ts` | `"direct" \| "model-only" \| "codemode" \| "deferred" \| "hidden"` |
 
 ```ts
-import { createAgentSession, defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { defineTool } from "@earendil-works/pi-coding-agent";
 
-const myTool = defineTool({
-  name: "my_tool",
-  label: "My Tool",
-  description: "Does something useful",
-  parameters: Type.Object({
-    input: Type.String({ description: "The input string" }),
-  }),
-  async execute(toolCallId, params, signal, onUpdate, ctx) {
-    return {
-      content: [{ type: "text", text: `Processed: ${params.input}` }],
-      details: { result: params.input.toUpperCase() },
-    };
+export const orderLookup = defineTool({
+  name: "order_lookup",
+  label: "Order lookup",
+  description: "Return the status of one order. Use it when the user gives an order id.",
+  parameters: Type.Object({ orderId: Type.String() }),
+  execute: async (toolCallId, params, signal, onUpdate) => {
+    onUpdate?.({ content: [{ type: "text", text: "looking up" }], details: {} });
+    if (signal?.aborted) {
+      return { content: [{ type: "text", text: "aborted" }], details: {}, isError: true };
+    }
+    return { content: [{ type: "text", text: `${params.orderId}:${toolCallId}` }], details: { orderId: params.orderId } };
   },
 });
-
-const { session } = await createAgentSession({
-  tools: ["read", "bash", "my_tool"],  // 显式声明允许的工具（含自定义）
-  customTools: [myTool],
-});
 ```
 
-### 方式二：在 Extension 内通过 `pi.registerTool()` 注册
+`defineTool` 只做类型保真：不写它时，把工具对象放进数组或变量会让 `params` 被推宽成 `unknown`。
+
+它还有第二个作用，和容器类型有关。`customTools` 选项声明成不带类型参数的 `ToolDefinition[]`，而 `defineTool()` 的返回类型自带一层 `ToolDefinition<any, any, any>`，所以它的结果放得进去。**一旦工具的类型被显式写成 `ToolDefinition<P, D, …>`**（最常见的是工厂函数写了返回类型），它就放不进 `ToolDefinition[]`：报 TS2322，错误指向 `renderCall`。原因是 `renderCall` / `renderResult` 是函数类型的属性，参数按严格逆变比较，而 `execute` 是方法声明、不受这条规则约束，所以报错位置和直觉对不上。
 
 ```ts
-const myExtension: ExtensionFactory = (pi) => {
-  pi.registerTool(defineTool({
-    name: "custom_search",
-    label: "Custom Search",
-    description: "Search custom index",
-    parameters: Type.Object({ query: Type.String() }),
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      // ...
-    },
-  }));
+// 反例 TS2322：类型被标注成 ToolDefinition<P, D> 的工具，放不进不带类型参数的 ToolDefinition[]
+import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const schema = Type.Object({ orderId: Type.String() });
+type Details = { found: boolean };
+
+// The return annotation narrows the value to a plain ToolDefinition<P, D>, dropping defineTool's wider type.
+export function makeOrderLookup(): ToolDefinition<typeof schema, Details> {
+  return defineTool({
+    name: "order_lookup",
+    label: "Order lookup",
+    description: "Look up one order.",
+    parameters: schema,
+    execute: async () => ({ content: [{ type: "text", text: "ok" }], details: { found: true } }),
+  });
+}
+
+export const deps: { customTools?: ToolDefinition[] } = { customTools: [makeOrderLookup()] };
+```
+
+容器一律把三个类型参数全打开。这样无论工具是 `defineTool()` 的返回值，还是被标注成 `ToolDefinition<P, D>`，都放得进：
+
+```ts
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+
+export interface SessionDeps {
+  customTools?: ToolDefinition<any, any, any>[];
+}
+```
+
+## `ToolDefinition` 字段全表
+
+| 字段 | 类型摘要 | 缺省 | 作用与坑 |
+|---|---|---|---|
+| `name` | `string` | 必填 | 模型调用与激活都按精确字符串匹配；包内没有字符集校验：空格、中文、`/` 都能注册并原样进入 provider 声明（测试 `the SDK accepts tool names with spaces, Chinese characters and slashes and declares them unchanged`），真实 provider 可能拒绝 |
+| `label` | `string` | 必填 | 终端界面显示用；服务端也要给，类型上不可省 |
+| `description` | `string` | 必填 | 给模型看的说明；写得含糊会让模型少调或乱调 |
+| `promptSnippet` | `string?` | 无 | 默认系统提示词 Available tools 节的一行摘要；省略时自定义工具不出现在该节 |
+| `promptGuidelines` | `string[]?` | 无 | 工具激活时追加到 Guidelines 节 |
+| `parameters` | `TSchema` | 必填 | 参数 schema；`pi.registerTool` 只检查它是 JS 对象（非 `null`、非数组），不检查 schema 的 `type`，`Type.String()` 也能注册（测试 `pi.registerTool accepts a non-object TypeBox schema because it only checks that parameters is an object`） |
+| `constrainedSampling` | `false \| ConstrainedSamplingConfig?` | 不请求 | provider 端约束采样；`false` 与省略等价 |
+| `prepareArguments` | `(unknown) => Static<TParams>?` | 无 | schema 校验前的兼容垫片；必须返回符合 schema 的对象 |
+| `outputSchema` | `TSchema?` | 无 | 声明成功结果里的 `structuredContent`；codemode 脚本拿结构化值而不是文本 |
+| `exposure` | `ToolExposure?` | `"direct"` | 决定是否声明给模型、能否被 `ctx.executeTool()` 调到，见下节 |
+| `namespace` | `ToolNamespace?` | 无 | 分组（如一个 MCP server）；codemode 按组列出 |
+| `reachesTools` | `(input) => "all" \| readonly string[]?` | 无 | 编排类工具声明"这次调用可能触达哪些工具"，MCP 晚注册时用来补注册 |
+| `annotations` | `ToolAnnotations?` | 无 | 只读 / 破坏性 / 幂等 / 开放世界提示；作者声明，未经验证，权限扩展可用 |
+| `defaultActive` | `boolean?` | `direct` / `model-only` 为 `true` | 注册时是否激活；`false` 需要被 `tools` 点名或 `setActiveToolsByName` 激活 |
+| `prepareLoadout` | `(loadout) => ToolLoadoutChanges?` | 无 | 激活集变化时调整模型看到的描述，或隐藏某些声明 |
+| `executionMode` | `"sequential" \| "parallel"?` | agent 默认 `parallel` | 单工具覆盖并发策略 |
+| `execute` | 五参数函数 | 必填 | 见下节 |
+| `renderShell` / `renderCall` / `renderResult` | 终端渲染 | 无 | 只影响终端界面；无界面服务不用 |
+
+## `execute()` 的参数与返回值
+
+| 参数 | 类型 | 含义 |
+|---|---|---|
+| `toolCallId` | `string` | 本次调用的 id；结果消息与嵌套调用记录靠它关联 |
+| `params` | `Static<TParams>` | 已按 schema 校验（并可能被 `prepareArguments` 预处理）的参数 |
+| `signal` | `AbortSignal \| undefined` | 中止信号；长任务要检查它，否则 `abort()` 后仍会继续跑 |
+| `onUpdate` | `(partialResult) => void \| undefined` | 流式进度；`execute` 的 promise 结算后的调用被忽略 |
+| `ctx` | `ExtensionToolContext` | 含 `cwd`、只读 `sessionManager`、`modelRegistry`、`tools`、`executeTool(name, args)` 等 |
+
+| 返回字段 | 类型 | 作用 |
+|---|---|---|
+| `content` | `(TextContent \| ImageContent)[]` | **模型看到的结果**；文本和图片。SDK **不截断**：100 KB 会完整进入会话与下一次请求（测试 `a custom tool's content is not truncated before it reaches the session or the next request`），更大的结果会先触发自动压缩；自定义工具要自己按预算截断或把全文放进 `details` |
+| `details` | `TDetails` | 宿主日志 / UI 用；必填，模型只看到 `content`，但 `details` 会随 `ToolResultMessage` 落进会话，保持 JSON 可序列化 |
+| `structuredContent` | `JsonValue?` | 与 `outputSchema` 对应的机器可读结果；不发模型，codemode 脚本接收 |
+| `usage` | `Usage?` | 工具自身用量；不计入主 LLM 上下文 |
+| `isError` | `boolean?` | 让模型把它当错误结果；`details` 仍保留 |
+| `terminate` | `boolean?` | 当前批次里**每个**最终结果都为真时才提前结束 agent 循环 |
+
+返回值必须是 `Promise<AgentToolResult<TDetails>>`。抛异常与 `isError: true` 对模型等价，但抛异常就没有机会返回结构化 `details`（测试 `a tool reports failure with isError: true or by throwing; both reach the model as an error result`）。`ToolResultMessage` 另含 `role`、`toolCallId`、`toolName`、`isError`、`timestamp`、`durationMs?`、`nestedCalls?`、`usage?`。
+
+## exposure 与激活
+
+| 取值 | 声明给模型 | `ctx.executeTool` 可达 | 注册时自动激活 |
+|---|---|---|---|
+| `direct`（缺省） | 激活时 | 激活时 | 是（除非 `defaultActive: false`） |
+| `model-only` | 激活时 | **永不可达** | 是（除非 `defaultActive: false`） |
+| `codemode` | 只有被显式激活时 | 注册后即可达 | 否 |
+| `deferred` | 只有被显式激活时 | 注册后即可达 | 否 |
+| `hidden` | 从不 | **不可达** | 否；激活它无效 |
+
+测试 `without an allowlist a codemode-exposed tool is never active but stays callable` 确认：无 `tools` 白名单时，`codemode` / `deferred` 工具不在 `getActiveToolNames()`，但出现在 `getCallableToolNames()` 且 `ctx.executeTool()` 能调到；`model-only` 被声明却调不到；`hidden` 连激活都不生效。
+
+三个方法回答不同问题：
+
+| 方法 | 回答 |
+|---|---|
+| `getActiveToolNames()` | 当前 active set（默认都声明给模型；`prepareLoadout` 可隐藏个别声明） |
+| `getCallableToolNames()` | 当前 `ctx.executeTool()` 能调到的工具（active `direct` + 全部 `codemode` / `deferred`） |
+| `getAllTools()` | **注册表**里的全部工具；无白名单时会含未激活的内置 `grep` / `find` / `ls` / `powershell` |
+
+```ts
+import { Type } from "typebox";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+
+export const tools: ExtensionFactory = (pi) => {
+  pi.registerTool({
+    name: "report_list",
+    label: "List reports",
+    description: "Return report names. It is called by codemode scripts.",
+    exposure: "codemode",
+    parameters: Type.Object({}),
+    execute: async () => ({ content: [{ type: "text", text: "q3" }], details: {} }),
+  });
 };
 ```
 
-### 两种方式怎么选
+## 内置工具工厂
 
-| 维度 | 方式一 `customTools` | 方式二 `pi.registerTool` |
-|------|---------------------|-------------------------|
-| 归属层级 | SDK 级（`createAgentSession` 参数） | 扩展级（走 extension runner） |
-| 生命周期 | 随 session 创建固定 | 随扩展 reload 重建 |
-| `sourceInfo` | `<sdk:工具名>` | 扩展路径 |
-| 分发复用 | 适合一次性嵌入 | 适合随扩展分发给多个项目 |
-| 受 `tools`/`excludeTools`/`noTools` 过滤 | 是 | 是（二者一致） |
+工具名与工厂（主入口导出 `createXTool` 与 `createXToolDefinition` 两类）：
 
-**决策提示**：纯 SDK 嵌入、工具只服务当前会话 → 用 `customTools`；要让工具随扩展分发出可复用的能力包、参与扩展热重载 → 用 `registerTool`。
+| 名称 | 工厂 | 关键选项（缺省） | 参数 | 权限 |
+|---|---|---|---|---|
+| `read` | `createReadTool` / `createReadToolDefinition` | `autoResizeImages`（true）、`resizeOptions`、`operations` | `path`、`offset?`、`limit?` | 读宿主用户可读的任意文件；绝对路径与 `..` 不限制 |
+| `bash` | `createBashTool` / `createBashToolDefinition` | `operations`、`commandPrefix`、`shellPath`、`exposeSessionEnvironment`（true）、`spawnHook` | `command`、`timeout?`（秒） | 以宿主用户权限执行任意命令；`cwd` 为会话目录；输出按 `DEFAULT_MAX_LINES` / `DEFAULT_MAX_BYTES` 截断，全文落主机临时文件（路径写进模型可见内容）；stdout/stderr 按 UTF-8 解码，非法字节变 `U+FFFD`，NUL 保留；Windows 默认依赖 Git Bash（据源码，未实测） |
+| `edit` | `createEditTool` / `createEditToolDefinition` | `operations` | `path`、`edits[]`（`oldText` / `newText`） | 读 + 写任意文件；`oldText` 必须精确且唯一匹配 |
+| `write` | `createWriteTool` / `createWriteToolDefinition` | `operations` | `path`、`content` | 创建目录并写任意文件 |
+| `grep` | `createGrepTool` / `createGrepToolDefinition` | `operations`（仅 `isDirectory`） | `pattern`、`path?`、`glob?`、`ignoreCase?`、`literal?`、`context?`、`limit?` | 只读搜索，底层是 ripgrep |
+| `find` | `createFindTool` / `createFindToolDefinition` | `operations`（`exists` / `glob`） | `pattern`、`path?`、`limit?` | 只读文件查找，底层是 fd |
+| `ls` | `createLsTool` / `createLsToolDefinition` | `operations`（`exists` / `stat` / `readdir`） | `path?`、`limit?` | 只读列目录 |
+| `powershell` | `createPowerShellTool` / `createPowerShellToolDefinition` | `operations`、`exposeSessionEnvironment`、`spawnHook` | 同 `bash` | PowerShell 的 shell 工具；**注册不分平台**（`dist/core/tools/index.js` 无条件创建它的定义；Windows 上未实测），在非 Windows 调用得到 `The powershell tool is only available on Windows.`（测试 `powershell is registered on non-Windows platforms and fails with a platform error`）；权限同 `bash` |
 
-### customTools 与 `tools` 白名单的两种用法（★ 易踩坑）
+`bash` 截断时完整输出写到主机临时文件（`details.fullOutputPath`），路径也作为文本进入模型可见的 `content`。`tool_result` 替换 `content` 不会改写 `details.truncation.content`，也不会删除该文件（测试 `a tool_result handler that rewrites content leaves the truncation details and full-output file unredacted`）；依赖脱敏时同时清理 details、删除文件，或不要在不可信会话里开 `bash`。临时文件由宿主机管理，会话结束时应主动清理。
 
-`customTools` 是否要进 `tools` 白名单，取决于你是否同时传了 `tools`：
+聚合工厂：`createCodingTools(cwd)` 返回 `read` / `bash` / `edit` / `write`；`createReadOnlyTools(cwd)` 返回 `read` / `grep` / `find` / `ls`。
 
-**(a) 不传 `tools`（默认全开）——customTools 自动激活**
+主入口的工具相关导出（测试 `ModelRegistry is a synchronous facade with no create(); the main entry hides AuthStorage and tool-selection helpers` 逐个核对）：
+
+| 类别 | 符号 |
+|---|---|
+| 存在 | `createReadTool` / `createBashTool` / `createEditTool` / `createWriteTool` / `createGrepTool` / `createFindTool` / `createLsTool` / `createPowerShellTool`；对应的 `createXToolDefinition`；`createCodingTools` / `createReadOnlyTools`；`defineTool`、`wrapRegisteredTool(s)`、`isXToolResult`；类型 `ToolDefinition`、`ToolExposure`、`ToolExecutionMode`、`ToolAnnotations`、`ToolNamespace`、`ToolLoadout`、`ToolInfo` |
+| 不导出 | `DEFAULT_TOOL_NAMES`、`getToolListError`、`applyToolModifiers`、`allToolNames`、`createTool`、`createToolDefinition`、`createAllTools`、`createAllToolDefinitions`、`createCodingToolDefinitions`、`createReadOnlyToolDefinitions` |
+
+`Tool` 类型来自 pi-ai（`pi-ai/dist/types.d.ts`），coding-agent 主入口不转出它。缺失的符号只存在于 `dist/core/tools/index.d.ts` 或 `dist/core/settings-manager.d.ts`；宿主要用就逐个 `createXToolDefinition` 组合。
 
 ```ts
-// 不传 tools：默认 read/bash/edit/write 全部 active，
-// customTools 通过 includeAllExtensionTools 自动加入 active 列表，无需列白名单
+import { createGrepToolDefinition, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
+
+declare const cwd: string;
+
+export const customBuiltins = [createReadToolDefinition(cwd), createGrepToolDefinition(cwd)];
+```
+
+内置工具的 `cwd` 只是相对路径的解析基准，不是牢笼：`read` / `edit` / `write` 接受绝对路径与 `..`，`bash` 直接在宿主进程外以用户权限执行。路径限制与沙箱是另外的层，见 [D06](../scenarios/D06-protected-paths.md) 与 [I04](../scenarios/I04-sandbox.md)。
+
+## 工具选择规则
+
+| 选项 | 效果 | 行为与依据 |
+|---|---|---|
+| 不传 `tools` / `noTools` | 设置里的 `defaultTools`，否则 `DEFAULT_TOOL_NAMES` 四个内置；扩展 / custom 的 `direct` 工具照常激活 | 默认激活 `["bash","edit","read","write"]`（测试 `without an option the four built-in tools and extension tools are active`、`customTools is active without a tools option and absent from a plain allowlist that omits it`；设置里的 `defaultTools` 只在不传 `tools` 时生效，测试 `A04: the defaultTools setting replaces the built-in default only when tools is omitted`） |
+| `noTools: "builtin"` | 不要四个内置默认，保留默认激活的扩展 / custom 工具（`defaultActive: false` 的不在此列，`defaultTools` 不参与） | 只剩 `["biz"]`（测试 `noTools: 'builtin' keeps extension tools; noTools: 'all' keeps nothing`、`A04: noTools takes the defaultTools setting out of the initial selection, and leaves defaultActive: false tools off`、`A04: customTools are active by default, a tools list can select only them, and noTools: builtin keeps them`） |
+| `noTools: "all"` | 注册表清空：内置、扩展、`customTools` 与 MCP 工具都不注册 | `[]`；测试 `noTools 'all' empties the tool registry, not only the active set`（注册表里有扩展工具和一个 `customTools` 工具时 `getAllTools()` 为空）；MCP 一项见 `noTools 'all' and tools: [] keep an MCP tool out of the registry whatever its exposure` |
+| `tools: string[]` | 名单（支持 `*` 模式）；白名单之外的工具**不注册**，`customTools` 一起过滤。例外：白名单里没有 `mcp__` 条目时，MCP 工具仍然注册——`direct` 的 MCP 工具不激活、不可调用；`codemode` / `deferred`（MCP 默认 `codemode` 映射为 `deferred`）仍在 `getCallableToolNames()`，可被 codemode 脚本或 `tool_search` 使用（测试 `a default-exposure MCP tool stays registered and callable under a plain allowlist but is not active`）。白名单里一旦有 `mcp__` 条目，只保留匹配的 MCP 工具；`tools: []` / `noTools: "all"` 才完全移除 MCP 工具，默认、`direct`、`codemode`、`deferred`、`hidden` 五种暴露方式都一样（测试 `noTools 'all' and tools: [] keep an MCP tool out of the registry whatever its exposure`） | `["biz"]` → 只有 `biz`；`[]` → `[]` |
+| `tools: ["+name" / "-name"]` | 只由修饰符组成时，对默认集合增删；名字必须精确、不能用 `*` | `["-bash"]` 等（测试 `a tools list made only of +name / -name entries edits the default selection`、`tools: ['codemode'] replaces the default set; ['+codemode'] adds codemode to it`；带 `*` 的修饰符报 `Invalid tools option`，测试 `+name / -name entries take exact names: a pattern among them is rejected`） |
+| 混合普通名与 `+`/`-` | 抛 `Invalid tools option` | `["read","+biz"]` 报错（测试 `mixing +name entries with plain names is rejected`） |
+| `excludeTools: string[]` | 白名单之后再剔除；支持 `*` 模式 | `["read","bash","biz"]` + 排除 `bash`（测试 `excludeTools applies after the allowlist`） |
+| `customTools: ToolDefinition[]` | 与内置一起注册；仍受 `tools` 白名单过滤 | `tools:["read"]` 时 custom 不注册（测试 `customTools are added alongside built-ins and are filtered by the tools allowlist`） |
+| 设置 `defaultTools` | 普通名替换默认四件套；纯 `+/-` 列表则是改动 | `["+codemode"]` 保留内置并加它（测试 `defaultTools resolves plain names as a replacement and +/- entries as modifiers`、`A04: the defaultTools setting replaces the built-in default only when tools is omitted`） |
+
+测试 `a plain tools allowlist keeps direct-exposure MCP tools registered but inactive until an mcp__ entry names them` 配置的是 `exposure: "direct"`，不能证明默认配置；默认 `codemode` 映射为 `deferred` 的行为由测试 `a default-exposure MCP tool stays registered and callable under a plain allowlist but is not active` 固定。
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+
+declare const model: Model<Api>;
+declare const orderLookup: ToolDefinition;
+
+// 服务端：一次性 agentDir、内存设置、关闭全部自动发现，显式接资源与模型。
+const agentDir = mkdtempSync(join(tmpdir(), "pi-tool-selection-"));
+const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
+const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
+const resourceLoader = new DefaultResourceLoader({
+  cwd: agentDir,
+  agentDir,
+  settingsManager,
+  noExtensions: true,
+  noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
+});
+await resourceLoader.reload();
 const { session } = await createAgentSession({
-  customTools: [myTool],
-  // 没有 tools 字段
+  cwd: agentDir,
+  agentDir,
+  modelRuntime,
+  model,
+  resourceLoader,
+  settingsManager,
+  tools: ["read", "grep", "find", "ls", "order_lookup"],
+  excludeTools: ["bash"],
+  customTools: [orderLookup],
+  sessionManager: SessionManager.inMemory(agentDir),
 });
 ```
 
-**(b) 传 `tools`（收紧工具集）——customTool 名必须进白名单**
+## 运行时切换
+
+`setActiveToolsByName(names)` 替换整个 active set，只保留注册表里存在且非 `hidden` 的名字（MCP 工具还受 `tool_search` 可激活规则约束）；unknown 与 `hidden` 被忽略。测试 `exposure decides declaration and ctx.executeTool reachability; hidden cannot be activated` 确认：只传一个 `hidden` 名字会得到空 active 集（原来的其他工具也被替换掉）。显式激活 `codemode` / `deferred` 工具会把它声明给模型，这正是 exposure 表里"被显式激活时"的含义。改动在下一次请求生效。
 
 ```ts
-// 传 tools：只有白名单内的工具激活；
-// 此时 customTool 名必须显式列入，否则被 isAllowedTool 滤掉
-const { session } = await createAgentSession({
-  tools: ["read", "my_tool"],   // 想保留 bash/edit/write 也要一并列出
-  customTools: [myTool],
-});
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+
+declare const session: AgentSession;
+
+session.setActiveToolsByName(["read", "order_lookup"]);
+const declared = session.getActiveToolNames();
+const callable = session.getCallableToolNames();
+const registered = session.getAllTools();
 ```
 
-> ⚠️ 常见误用：只想"加一个自定义工具"却画蛇添足地传了 `tools: ["my_tool"]`，结果把 read/bash/edit/write 全滤掉了。**纯加工具场景用 (a)，不要传 `tools`**。
+## 关键规则
 
-## ToolDefinition 接口详解
+- **`parameters` 必须是 JS 对象**：`pi.registerTool` 只检查它不是 `null`、不是数组、`typeof` 为 object；数组或 `null` 会抛 `must define an object parameter schema`。它不检查 schema 的 `type`，`Type.String()` 也能注册（测试 `pi.registerTool accepts a non-object TypeBox schema because it only checks that parameters is an object`）；provider 是否接受取决于 provider 自己的 API。
+- **名字按精确字符串匹配**：`tools` / `excludeTools` 支持 `*`，`+name` / `-name` 不支持；`setActiveToolsByName` 也是精确匹配，拼错就静默不激活。MCP 工具用 `mcp__<server>__<tool>`（以及 `list_mcp_resources` 等）命名，core 按前缀识别它们。
+- **`exposure` 不是安全边界**：`hidden` 只让它不可达、不可声明，不阻止注册的代码存在于进程里；不要在工具里用 `exposure` 代替权限检查。
+- **白名单在注册层生效**：名单外的工具不会进入注册表，所以 `ctx.executeTool()` 返回 `Tool X not found` 而不是权限错误。
+- **`getAllTools()` 不等于激活集**：无 `tools` 白名单时 8 个内置定义都注册，默认只激活 4 个；白名单会连注册一起过滤。UI 选择器要用 `getActiveToolNames()` / `getCallableToolNames()`。
+- **失败要显式标记**：只在 `content` 文本里写"失败"模型仍会当成成功；用 `isError: true` 或抛异常。
+- **长任务检查 `signal`**：`abort()` 只会中止 agent 循环并把信号传进来，不会终止你的异步操作。
+- **`details` 落进会话**：它随 `ToolResultMessage` 进入会话历史（持久会话会写盘），保持 JSON 可序列化并避免放密钥。
 
-```ts
-interface ToolDefinition<TParams extends TSchema, TDetails = unknown, TState = any> {
-  name: string;                    // 工具名，LLM 调用时使用
-  label: string;                   // UI 中显示的人类可读标签
-  description: string;             // 给 LLM 看的工具描述
+## 踩坑
 
-  promptSnippet?: string;          // 出现在系统提示词 "可用工具" 区块的一行摘要
-  promptGuidelines?: string[];     // 追加到系统提示词 "Guidelines" 区块的提示项
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `Type 'TypeBoxAgentTool<...>' is not assignable to type 'string'` | 把工具对象放进了 `tools` | `tools` 只放名字；对象走 `customTools` 或 `pi.registerTool` |
+| `Module '"@earendil-works/pi-ai"' has no exported member 'Type'` | `Type` 不是 pi-ai 的公开导出 | 宿主代码 `import { Type } from "typebox"` |
+| `Cannot find module 'typebox'` | 它是 pi 的传递依赖，不是 peer | 在自己的 `package.json` 声明 `typebox` |
+| `params` 是 `unknown`、访问属性报错 | 上下文推导丢失（装进数组或变量） | 用 `defineTool({...})` 或显式 `ToolDefinition<typeof schema>` |
+| `Type 'ToolDefinition<TObject<…>, …, any>' is not assignable to type 'ToolDefinition<TSchema, unknown, any>'`，并提到 `renderCall`（TS2322） | 工具类型被显式写成了 `ToolDefinition<P, D>`（如工厂函数的返回类型），放进了不带类型参数的 `ToolDefinition[]` | 容器写 `ToolDefinition<any, any, any>[]`；`AnyToolDefinition` 没有导出，自己写全三个参数 |
+| 工具注册了却不出现在模型可选列表 | `exposure` 是 `codemode` / `deferred` / `hidden`，或 `defaultActive: false` | 用 `tools` 点名或 `setActiveToolsByName` 激活；`hidden` 永远不可见 |
+| `ctx.executeTool()` 得到 `Tool helper not found` | helper 不在白名单，或 `exposure: "model-only"` / `"hidden"` | 把 helper 加入 `tools`；需要嵌套调用就用 `codemode` / `deferred` |
+| `getActiveToolNames()` 里没有刚注册的工具 | 注册不等于激活；或名字拼错 | 查 `getAllTools()` 确认注册，再按精确名字激活 |
+| `Property 'details' is missing`（TS2741） | `details` 是必填字段 | 返回 `details: {}`；不要把大对象只塞进 `content` |
+| 工具失败但模型继续当成成功 | 只在 `content` 里写了错误文本 | 返回 `isError: true` 或抛异常 |
+| 中止后工具还在跑 | `execute` 没检查 `signal` | 每个 await 点前检查 `signal?.aborted`，把 signal 传给下层请求 |
+| 本以为路径被 cwd 限制，结果读到了 `../` | 文件工具接受绝对路径与 `..`；`cwd` 只影响相对路径 | 用扩展拦截或进程隔离，见 [D06](../scenarios/D06-protected-paths.md) |
+| `Invalid tools option: tool names cannot be mixed with +name or -name entries` | 混用了普通名与修饰符 | 二选一：全名单，或全 `+/-` |
 
-  parameters: TParams;             // TypeBox schema，定义工具参数
-  constrainedSampling?: false | ConstrainedSamplingConfig;  // 工具约束采样（见下文详解）
-  renderShell?: "default" | "self"; // 控制外壳渲染方式
+## 相关
 
-  prepareArguments?: (args: unknown) => Static<TParams>;
-  executionMode?: ToolExecutionMode; // "sequential" | "parallel"
-
-  execute(
-    toolCallId: string,
-    params: Static<TParams>,
-    signal: AbortSignal | undefined,     // 用于响应取消信号
-    onUpdate: AgentToolUpdateCallback<TDetails> | undefined, // 流式更新回调
-    ctx: ExtensionContext,              // 扩展上下文
-  ): Promise<AgentToolResult<TDetails>>;
-
-  renderCall?: (args: Static<TParams>, theme: Theme, context: ToolRenderContext<TState, Static<TParams>>) => Component;
-  renderResult?: (result: AgentToolResult<TDetails>, options: ToolRenderResultOptions, theme: Theme, context: ToolRenderContext<TState, Static<TParams>>) => Component;
-}
-```
-
-> ℹ️ **`renderCall` / `renderResult` 是 interactive 模式（TUI）专属**：它们返回 `Component`（终端 UI 组件），只在 TUI 渲染工具调用/结果时被调用。**SDK 嵌入场景（RPC/print/json 模式）不渲染 Component，这两个字段可完全省略**。SDK 用户只需实现 `name` / `label` / `description` / `parameters` / `execute` 即可。
-
-### `defineTool()` 包装函数
-
-```ts
-export function defineTool<TParams extends TSchema, TDetails = unknown, TState = any>(
-  tool: ToolDefinition<TParams, TDetails, TState>,
-): ToolDefinition<TParams, TDetails, TState> & AnyToolDefinition;
-```
-
-**作用**：保持 `parameters` 的 TypeBox 类型推断不被 `customTools` 数组类型收窄为 `unknown`。当把工具定义赋值给变量或在数组中传递时，强烈推荐使用。
-
-## AgentToolResult 结构
-
-`execute()` 必须返回该类型：
-
-```ts
-interface AgentToolResult<TDetails> {
-  content: (TextContent | ImageContent)[];  // 返回给 LLM 的内容
-  details: TDetails;                         // 扩展专用元数据（不进 LLM 上下文）
-  usage?: Usage;                             // 工具自身的 token 使用量（工具内部调 LLM 时回传）。注意：它**纳入 cost/token 展示总计**（归入 "Tools/summaries" 桶），但**不参与 context 窗口核算**——context 只算 assistant 消息的 provider usage，tool usage 不会喂回去膨胀上下文
-  addedToolNames?: string[];                 // transcript-level 动态工具注册（动态工具发现的替代路径）
-  terminate?: boolean;                       // 设为 true 可在当前工具批次完成后提前终止 agent loop
-}
-```
-
-### constrainedSampling（工具约束采样）
-
-**解决什么问题**：LLM 调用工具时，参数可能是任意自由文本——但你希望某些字段严格符合结构（如完整 JSON、正则约束、Lark 语法）。`constrainedSampling` 字段让 provider 在采样阶段就强制约束，提升工具参数生成质量（尤其结构化数据 / JSON 输出场景）。
-
-**两种约束类型**（`ConstrainedSamplingConfig`，见 `packages/ai/src/types.ts`）：
-
-```ts
-type ConstrainedSamplingConfig =
-  | { type: "json_schema"; strict: "prefer" | "require" }   // JSON Schema 约束（"require" = 必须支持，"prefer" = 优先但允许降级）
-  | { type: "grammar"; variants: Partial<Record<GrammarFormat, string>> }  // 语法约束（GrammarFormat = "openai_lark" | "openai_regex"）
-```
-
-**用法示例**：
-
-```ts
-const strictJsonTool = defineTool({
-  name: "structured_query",
-  // ...
-  parameters: Type.Object({ /* ... */ }),
-  // 强制 LLM 按工具的 TypeBox schema 严格生成参数
-  constrainedSampling: { type: "json_schema", strict: "require" },
-  async execute(...) { /* ... */ },
-});
-
-const grammarTool = defineTool({
-  name: "regex_match",
-  // ...
-  // 用 OpenAI Lark 语法 + 备用 regex 两种格式约束
-  constrainedSampling: {
-    type: "grammar",
-    variants: {
-      openai_lark: 'start: "hello" " " NAME',
-      openai_regex: '^hello [A-Z]+$',
-    },
-  },
-  async execute(...) { /* ... */ },
-});
-
-const unconstrainedTool = defineTool({
-  name: "free_form",
-  // ...
-  constrainedSampling: false,  // 显式禁用约束采样（等价于 undefined）
-  async execute(...) { /* ... */ },
-});
-```
-
-**注意**：provider 能力元数据会自动检测是否支持，不支持的 provider 会忽略约束并按普通采样生成（`strict: "require"` 的工具在不支持 provider 上可能降级）。
-
-- `content` 中的文字会参与后续的 LLM 对话上下文
-- `details` 是工具返回的结构化数据，用于 UI 渲染或扩展内部逻辑
-- `terminate` 仅当同一批次所有工具都返回 `terminate: true` 时生效，agent 不再继续下一轮 LLM 调用
-
-## execute() 各参数说明
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `toolCallId` | `string` | 本次工具调用的唯一 ID |
-| `params` | `Static<TParams>` | 经 TypeBox schema 校验后的参数 |
-| `signal` | `AbortSignal \| undefined` | 取消信号，用于支持中断长时间运行的工具 |
-| `onUpdate` | `AgentToolUpdateCallback \| undefined` | 流式更新回调，可在执行中途推送进度 |
-| `ctx` | `ExtensionContext` | 工具运行时的会话上下文，常用：`ctx.cwd`（项目根）、`ctx.model`（当前模型）、`ctx.modelRegistry`、`ctx.mode`、`ctx.sessionManager`、`ctx.ui`（UI 交互，仅 interactive/RPC 模式可用，可用 `ctx.hasUI` 判断）、`ctx.signal`（abort 信号，用于响应中断）、`ctx.abort()`（自行中断）、`ctx.compact()`（触发压缩）、`ctx.getSystemPrompt()`、`ctx.scopedModels` 等。⚠️ 注意：`getFlag()` **不在** `ctx` 上——它在扩展 factory 的 `pi`（`ExtensionAPI`）对象上，即 `pi.getFlag("x")`，在 `execute()` 的 `ctx` 里取不到 |
-
-## 关键注意事项
-
-1. **工具名称唯一性（静默 first-wins）**：当多个扩展注册同名工具时，**先注册的扩展胜出，后者被静默忽略**——没有任何 diagnostic 提示。diagnostic 体系（`ResourceDiagnostic`）只覆盖 shortcut 和 command，不覆盖 tool。因此想用"晚加载的扩展覆盖前者"不可靠；需要覆盖时改用 `customTools`（数组中后写的工具在 registry 中后注册，配合白名单可精确控制），或用 `pi.setActiveTools()` 动态切换。
-2. **`tools` 白名单**：`createAgentSession({ tools: [...] })` 中的工具名必须包含自定义工具名，否则不会启用
-3. **`noTools` / `excludeTools`**：`noTools: "builtin"` **默认不激活**内置工具（read/bash/edit/write 仍在 registry，未被删除——后续可通过 `setActiveTools` 重新激活），但扩展工具不受影响；`noTools: "all"` 则连扩展工具的默认激活也一并跳过（`initialActiveToolNames` 为空）。`excludeTools: ["bash"]` 按名排除单个工具。配合 `tools` 白名单灵活控制工具集
-4. **`prepareArguments`**：在 schema 校验之前运行，用于兼容性转换或参数清洗
-5. **`signal` 参数**：实现工具时务必检查 `signal.aborted`，在长时间操作中及时终止
-6. **`renderShell: "self"`**：告诉 UI 框架不要包裹默认的外壳，由工具自己渲染边框
-7. **`withFileMutationQueue`**：SDK 导出的高阶函数（`core/tools/index.ts`），用于给文件操作加串行队列。同一文件的写操作排队执行，不同文件的仍可并行。内置 `edit` / `write` 工具已内置使用；自定义文件操作工具如有并发写入冲突，可手动包裹 `withFileMutationQueue(filePath, async () => { ... })`。签名：`withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>): Promise<T>`
-
-> 其他内置工具（bash / edit / write / grep / find / ls）各自的 Options 接口（`BashToolOptions` / `EditToolOptions` 等）详见源码：
-> `core/tools/{bash,edit,write,grep,find,ls}.ts`
-
-## 内置工具的安全边界（实测）
-
-### 内置 read tool 不支持路径白名单
-
-**现象**：用 `createReadTool(cwd)` 创建的内置 read tool，`cwd` 只决定**相对路径的解析基目录**，不限制可读范围。模型理论上可以读项目任意文件。
-
-**后果**：处理含 `.env`（API Key）、源码、密钥等敏感文件的项目时，存在提示词注入风险——恶意用户输入可能诱导模型 `read .env`，把密钥泄露到对话上下文。
-
-**`ReadToolOptions` 实际字段**（确认于 pi-coding-agent 类型定义）：
-
-```ts
-interface ReadToolOptions {
-  autoResizeImages?: boolean;   // 图片自动缩放（默认 true，最大 2000x2000）
-  operations?: ReadOperations;  // 自定义文件读取实现（用于 SSH 等远程场景）
-}
-```
-
-**没有** `allowedPaths` / `sandbox` / `rootDir` 之类的路径限制字段。其他内置工具（bash / edit / write）的 options 同样不含路径白名单——内置工具的定位是"通用 coding 工具"，安全边界需使用者自行加。
-
-> 💡 **bash 工具的命令拦截点**：虽然没有路径白名单，`BashToolOptions` 提供了 `spawnHook?: BashSpawnHook`（签名 `(context: BashSpawnContext) => BashSpawnContext`），在命令真正 spawn 之前被调用，可改写或拒绝命令——这是 bash 工具内置的安全/审计挂钩点。详见 `core/tools/bash.ts` 的 `BashSpawnHook` 类型。
-
-**对策**：用 `createReadToolDefinition()` 拿到内置定义，包装一层路径校验。保留内置的 offset / limit / 截断 / 图片处理能力，只在执行前做路径检查：
-
-```ts
-import {
-  createReadToolDefinition,
-  defineTool,
-} from "@earendil-works/pi-coding-agent";
-import * as path from "node:path";
-
-const ALLOWED_DIR = path.resolve(process.cwd(), ".pi", "skills");
-const baseRead = createReadToolDefinition(process.cwd());
-
-export const readSkillTool = defineTool({
-  ...baseRead,
-  name: "read",
-  description:
-    baseRead.description +
-    "。安全限制：仅允许读取 .pi/skills/ 目录内文件。",
-  async execute(toolCallId, params, signal, onUpdate, ctx) {
-    const requested = path.resolve(process.cwd(), params.path);
-    // 必须严格位于 ALLOWED_DIR 内（防 ../ 逃逸、防 .pi\skills-evil\ 前缀欺骗）
-    const allowed =
-      requested === ALLOWED_DIR ||
-      requested.startsWith(ALLOWED_DIR + path.sep);
-    if (!allowed) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `权限拒绝：read 工具只能读取 ${ALLOWED_DIR} 内的文件。`,
-          },
-        ],
-      };
-    }
-    return baseRead.execute(toolCallId, params, signal, onUpdate, ctx);
-  },
-});
-```
-
-**典型应用场景**：当 read tool 主要用于"让模型按需读 skill 正文"时（见 [09-skills.md](09-skills.md) 的「Skill 正文不自动注入」踩坑节），把范围限制在 `.pi/skills/` 既满足 pi-agent 渐进式披露的设计意图，又彻底杜绝敏感文件泄露。
+- 决定开哪些工具：[A04](../scenarios/A04-tool-whitelist.md) ｜ 写业务工具：[D01](../scenarios/D01-custom-tool.md)
+- 运行时增减与仅供嵌套：[D02](../scenarios/D02-dynamic-tools.md) ｜ 拦截 / 改写调用：[E01](../scenarios/E01-tool-intercept.md)
+- 路径限制：[D06](../scenarios/D06-protected-paths.md) ｜ 进程隔离：[I04](../scenarios/I04-sandbox.md)
+- 扩展 API 全表：[07](07-extensions-api.md) ｜ 模型运行时：[05](05-model-runtime.md)
+- 工具选择的测试在 `06-tool-selection.test.ts`，例如测试 `without an option the four built-in tools and extension tools are active`；各条工具行为的测试在 `02-tools.test.ts`，例如测试 `a tool_call handler can block a call and can rewrite arguments in place`

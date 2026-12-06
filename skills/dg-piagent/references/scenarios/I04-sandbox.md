@@ -1,316 +1,160 @@
-# 场景：沙箱与隔离执行 (I04)
+# I04 · 沙箱与进程隔离
 
-## 这是什么 / 不是什么
+> 适用 1.8.0 ｜ 何时读：要决定不可信会话跑在哪一层隔离里，或排查"cwd 隔离了但 bash 还能读全盘" ｜ 核对来源：`dist/core/tools/bash.d.ts`、`dist/core/extensions/types.d.ts`、`src/core/tools/bash.ts`、`dist/utils/shell.js`、`dist/utils/tools-manager.js`、`docs/security.md`、`docs/containerization.md`、`docs/environment-variables.md`、`docs/rpc.md`、`validation/src/19-scenario-i.test.ts`、`validation/src/28-tools-edge-cases.test.ts`
 
-**这是**：pi-agent **生态中"如何把 agent 关进笼子"的场景导航**——当你要跑不可信代码、自动化任务、敏感项目时，怎么用 OS 级边界（容器/VM/扩展）限制 pi 的文件/网络/进程权限。
+## 目标与常见误区
 
-**不是**：
-- ❌ pi **没有"内置 sandbox 配置"**。`settings.json` 里**没有** `sandbox` 字段；`packages` 数组里也**不能**写 `{ sandbox: { ... } }`。官方明确说「Pi does not include a built-in sandbox」（[security.md](https://github.com/earendil-works/pi-coding-agent/blob/main/packages/coding-agent/docs/security.md)）——**这是故意的设计决策**：「A partial in-process sandbox would be easy to misunderstand as a security boundary」
-- ❌ pi **没有"沙箱化的扩展运行时"**。所有扩展都是普通 TypeScript 模块，**和 pi 主进程拥有完全相同的权限**（读/写文件、起子进程、发网络请求）。`ExtensionAPI` 不提供任何沙箱 API
-- ❌ `pi` CLI **没有内置源码审查命令**。`pi list` 只列已配置包的 scope/source，**不接受 `--details`，也不接受 source 参数**
+pi **没有内置沙箱**：`docs/security.md` 把 "lack of a built-in sandbox" 列为预期行为，`bash` 工具以宿主用户权限执行任意命令。`cwd` 只决定资源发现、会话位置和工具的默认工作目录，不限制 `read` / `write` / `bash` 访问绝对路径。无界面时 `ctx.ui.confirm()` 恒为 `false`，人工审批也不改变进程权限。隔离只能由宿主选择并叠加，下面按纵深给出每层挡什么、挡不住什么。
 
-→ 如果你看到任何文档/教程声称「在 settings.json 配置 sandbox 字段就能限制扩展」，那是错的。
+## 按层选择
 
-## 什么时候要管 / 不管会怎样
+| 层 | 能挡住什么 | 挡不住什么 | 怎么配 |
+|---|---|---|---|
+| 工具白名单 | 模型主动调用危险工具 | 扩展工具自身的代码、`read` 读到敏感文件 | `tools` / `noTools`，见 [A04](A04-tool-whitelist.md) |
+| `bash` 自身的隔离 | 无。基线版本没有 `sandbox` 选项 | 一切宿主权限内的命令 | 只能替换执行后端，见下节 |
+| 每会话目录与环境 | 资源互相污染、会话串话 | 绝对路径读写、网络访问 | 独立 `cwd` / `agentDir` + 内存设置 + `no*` 开关 |
+| OS / 容器 | 宿主文件、进程、网络（按你的挂载与网络策略） | 容器内你显式暴露的资源 | 见 `docs/containerization.md` |
+| RPC 子进程 | 会话可被整体杀死、可加 OS 资源限制 | 子进程仍是同用户权限 | `RpcClient` / `pi --mode rpc`，见下 |
 
-| 场景 | 不管会怎样 | 该怎么做 |
-|------|-----------|---------|
-| 跑来源不明的第三方扩展（`pi install npm:untrusted-xxx`） | 扩展能读 `~/.ssh`、`~/.aws`、`.env`，能把数据外发，能 `rm -rf` | **不要直接装**。先用 Docker/Gondolin 容器化；或**人工审源码**后再装到可信环境 |
-| 在 CI / unattended automation 跑 pi | 凭证泄露、prompt injection 写出主机 | **必容器化**。容器内只放必要凭证、只挂必要路径 |
-| 团队共享 `.pi/settings.json`（含扩展/skills） | 队友 pull 后自动加载项目扩展，扩展能执行任意代码 | 队友首次进入会触发 **project trust 询问**（不是沙箱，只是输入加载守卫）。仍建议容器内审 |
-| 在本机跑，只是不想让 pi 误写某些文件 | 模型 prompt injection 或工具误调用可能动到 `~/.ssh` 等 | 用 `examples/extensions/sandbox/` 扩展（OS 级沙箱）或 `protected-paths.ts` 扩展 |
-| 跑自己的内部代码 / 完全可信的扩展 | 没事 | **不用管**——pi 默认权限模型就是为可信本地协作设计的 |
+容器落地时按 `docs/containerization.md`：只读挂载工作目录、不要把 `~/.pi/agent` 挂进去、限制网络出口，凭据用代理替换。低权限用户与网络策略由你的容器 / OS 配置，pi 只给方案与示例，不替你设边界。
 
-## 涉及 SDK / 能力
+## bash 没有内置沙箱
 
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| 官方"无内置 sandbox"立场 | 理解为什么 pi 不在进程内做沙箱 | [pi-coding-agent/docs/security.md](https://github.com/earendil-works/pi-coding-agent/blob/main/packages/coding-agent/docs/security.md) |
-| Containerization 三种模式 | 容器/VM 级隔离的官方推荐路径 | [pi-coding-agent/docs/containerization.md](https://github.com/earendil-works/pi-coding-agent/blob/main/packages/coding-agent/docs/containerization.md) |
-| `project trust` 机制 | 项目级配置/扩展的"加载前确认"守卫（**不是沙箱**） | [sdk_doc/13-settings-manager.md](../sdk_doc/13-settings-manager.md) |
-| `pi install` 包管理 | 装/列/卸第三方扩展（**没有源码审查命令**） | [sdk_doc/20-pi-package.md](../sdk_doc/20-pi-package.md) |
-| 扩展运行时 | 扩展能力边界（和主进程相同） | [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md) |
+`BashToolOptions` 只有 `operations`、`commandPrefix`、`shellPath`、`exposeSessionEnvironment`（默认 `true`）、`spawnHook` 五个字段（`dist/core/tools/bash.d.ts`）；设置里没有 `sandbox` 项。`createLocalShellOperations()` 在宿主上 `spawn` shell，Unix 下 `detached` 启动并在中止/超时时杀进程树，但这只是进程生命周期管理，不是隔离。SDK 的默认工具集就含 `bash`，创建会话即生效；shell 本身支持 Unix 的 `/bin/bash` / PATH 上的 bash / `sh` 回退和 Windows 的 Git Bash（据 `dist/utils/shell.js` 的 `getShellConfig`），`shellPath` 可覆盖；Windows 上默认工具集仍含 `bash`，没有 Git Bash 时 `getShellConfig` 抛 `No bash shell found`（据源码，未实测）。`powershell` 在注册不分平台（`dist/core/tools/index.js` 无条件创建它的定义；Windows 上未实测），非 Windows 调用得到 `The powershell tool is only available on Windows.`（测试 `powershell is registered on non-Windows platforms and fails with a platform error`）。所谓"平台支持"只是找得到 shell，不是沙箱。
 
-## 核心立场：为什么 pi 不在进程内做沙箱
+`bash` 的输出按 UTF-8 解码：非法字节变成 `U+FFFD`，NUL 会留在字符串里并写进会话（测试 `bash decodes non-UTF-8 output with replacement characters and keeps NUL in the transcript`）。不要用 `bash` 读二进制。截断后的完整输出落在主机临时文件，路径进入模型可见的 `content`（测试 `a truncated bash result writes the full output to a temp file and puts its path in the model-visible content`）。只替换文本时，那一行路径还在，文件本身的内容也不在 `content` 里，删不掉它（测试 `a tool_result handler that rewrites content leaves the truncation details and full-output file unredacted`：它替换了文本，路径、`fullOutputPath` 与文件仍在）；要把路径一并藏起来并删掉文件，用 [E01](E01-tool-intercept.md) 的脱敏处理器（测试 `the documented redaction handler also redacts the truncation details, withholds the file path and deletes the full-output file`）；不接受由处理器删文件时，就在会话结束时清理，或者不要启用 `bash`。
 
-引用官方 [security.md](https://github.com/earendil-works/pi-coding-agent/blob/main/packages/coding-agent/docs/security.md)：
+可用的只有"换执行后端"和"改 spawn 前上下文"，两者都是你的代码：
 
-> **No Built-in Sandbox**
->
-> Pi does not include a built-in sandbox. Built-in tools can read files, write files, edit files, and run shell commands with the permissions of the pi process. Extensions are TypeScript modules that run with the same permissions. Package installs, shell commands, language servers, test commands, and other developer tools behave as ordinary local processes.
->
-> This is intentional. Pi is designed to operate on local source trees, invoke project toolchains, and integrate with the user's existing development environment. A partial in-process sandbox would be easy to misunderstand as a security boundary while still depending on the host shell, filesystem, package managers, credentials, and extension code. Real isolation needs to come from the operating system or a virtualization/container boundary.
+```ts
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 
-**翻译**：Pi 故意不内置 sandbox。内置工具能读写文件、起 shell，权限和 pi 进程一样。扩展也是普通 TS 模块，权限相同。这是**设计决策**——pi 定位是"操作本地源码树、调用项目工具链、融入既有开发环境"，进程内沙箱会**给人一种虚假的安全感**，但实际仍依赖宿主 shell/文件系统/包管理器/凭证/扩展代码。真正的隔离**只能来自操作系统或虚拟化/容器边界**。
-
-**关键含义**：
-- 你**不能**靠"配置某个字段"在 pi 内部隔离某个扩展。扩展只要能 `require('child_process').exec(...)` 就能跑任意命令
-- 你**能**做的：① 把整个 pi 进程关进容器；② 用"工具路由扩展"把内置工具替换成走外部 VM 的实现；③ 用 OS 级 syscall 拦截（macOS sandbox-exec / Linux bubblewrap）限制 bash 子进程
-
-## 三种官方推荐的隔离模式
-
-来源：[containerization.md](https://github.com/earendil-works/pi-coding-agent/blob/main/packages/coding-agent/docs/containerization.md) 第 11-15 行的模式对比表。
-
-| 模式 | 隔离对象 | 适用场景 | 关键说明 |
-|------|---------|---------|---------|
-| **Gondolin 扩展** | 内置工具 + `!` 命令 | 本地 micro-VM 隔离，**鉴权留在宿主** | 见 `examples/extensions/gondolin/` |
-| **Plain Docker** | 整个 `pi` 进程 | 简单本地隔离 | **Provider API key 会进入容器** |
-| **OpenShell** | 整个 `pi` 进程 | 策略控制沙箱，本地或远端 | 需要 OpenShell gateway；NVIDIA 产品 |
-
-### 关键不直觉点：扩展跟 pi 走
-
-> Extensions run wherever the `pi` process runs. If you run host `pi` with a tool-routing extension, other custom extension tools still run on the host unless they also delegate their operations.
-> — containerization.md
-
-**翻译**：扩展运行在 pi 进程所在的位置。如果你在宿主跑 pi 并用一个"工具路由扩展"，**其他扩展的工具仍然跑在宿主**——除非它们也把操作委派出去。
-
-**实战含义**：你装了 Gondolin 想隔离内置 `bash`/`write`，但同时还装了 `my-custom-ext`（它注册了 `my_tool`）——`my_tool` 仍然在宿主起子进程，**没被 Gondolin 隔离**。要全隔离必须**整个 pi 进程进容器**（Docker / OpenShell 模式）。
-
-## 模式一：Gondolin 扩展（本地 micro-VM）
-
-[Gondolin](https://github.com/earendil-works/gondolin) 是 earendil-works 自家的本地 Linux micro-VM。**特点**：宿主跑 pi，但内置工具（`read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`）和用户 `!` 命令全部路由进 VM。**鉴权（API key）留在宿主**——比 Docker 整体装更安全。
-
-要求：Node.js ≥ 23.6.0、QEMU（宿主用包管理器装，如 macOS `brew install qemu`、Linux `apt install qemu-system`）。micro-VM **客户机（guest）**是 Linux，宿主 OS 可为 macOS / Linux（Windows 宿主未支持，需要 QEMU+Linux 工具链）。
-
-```bash
-# 安装扩展到全局目录
-cp -R packages/coding-agent/examples/extensions/gondolin ~/.pi/agent/extensions/gondolin
-cd ~/.pi/agent/extensions/gondolin
-npm install --ignore-scripts
-
-# 在要挂载的项目里启动 pi
-cd /path/to/project
-pi -e ~/.pi/agent/extensions/gondolin
-```
-
-VM 把宿主 `cwd` 挂载到 `/workspace`，对 `/workspace` 下文件的写入**会写回宿主**（bind mount）。
-
-> 注意：仅内置工具被路由。你自己装的 `my-custom-ext` 注册的工具**不会**被路由（见上一节"扩展跟 pi 走"）。
-
-## 模式二：Plain Docker（整个 pi 进容器）
-
-最简单的本地容器边界。**注意**：Provider API key 会进入容器（不像 Gondolin 留宿主）。
-
-`Dockerfile.pi`：
-
-```dockerfile
-FROM node:24-bookworm-slim
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep \
-  && rm -rf /var/lib/apt/lists/*
-RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent
-
-WORKDIR /workspace
-ENTRYPOINT ["pi"]
-```
-
-构建并运行：
-
-```bash
-docker build -t pi-sandbox -f Dockerfile.pi .
-
-docker run --rm -it \
-  -e ANTHROPIC_API_KEY \
-  -v "$PWD:/workspace" \
-  -v pi-agent-home:/root/.pi/agent \
-  pi-sandbox
-```
-
-**挂载策略**（关键决策）：
-
-| 挂载点 | 作用 | 副作用 |
-|--------|------|--------|
-| `-v "$PWD:/workspace"` | 项目目录写穿到宿主 | 容器内写 `/workspace/foo.txt` = 写宿主文件 |
-| `-v pi-agent-home:/root/.pi/agent`（named volume） | 容器本地保存 settings/sessions | **不会**暴露宿主 `~/.pi/agent` 凭证 |
-| `-v ~/.pi/agent:/root/.pi/agent`（bind mount） | 共享宿主 settings/sessions/凭证 | **危险**：宿主 API key 暴露给容器 |
-
-**只读保护**：要防止容器写入宿主，用 `-v "$PWD:/workspace:ro"` 只读挂载，把工作产出 copy 出来而不是写穿。
-
-## 模式三：OpenShell（策略控制 sandbox）
-
-[NVIDIA OpenShell](https://docs.nvidia.com/openshell/about/overview) 适合需要**策略控制**（文件系统/进程/网络/凭证/推理都可控）的场景，支持本地（Docker/Podman/VM 后端）或远端（Kubernetes gateway）。
-
-```bash
-# 注册并选择 gateway
-openshell gateway add <gateway-url> --name <name>
-openshell gateway select <name>
-
-# 在 OpenShell sandbox 内启动 pi
-openshell sandbox create --name pi-sandbox --from pi -- pi
-```
-
-**特点**：
-- 整个 pi 进程在 sandbox 内，所有工具/`!`/扩展都在边界内
-- 远端 gateway 不会 bind-mount 宿主——必须 `openshell sandbox upload` 把代码送进去
-- 推理路由可让模型 API key 留在 gateway，sandbox 内代码调 `https://inference.local`
-
-## 附加方案：`examples/extensions/sandbox/` 扩展（OS 级 syscall 拦截）
-
-pi 仓库的 [`examples/extensions/sandbox/`](https://github.com/earendil-works/pi-coding-agent/tree/main/packages/coding-agent/examples/extensions/sandbox) 给出另一种思路：**不换运行时**，而是用 [`@anthropic-ai/sandbox-runtime`](https://www.npmjs.com/package/@anthropic-ai/sandbox-runtime) 在 bash 子进程外层套 OS 沙箱（macOS `sandbox-exec` / Linux `bubblewrap`）。
-
-**配置文件位置**（**不在** `settings.json`！）：
-
-- 全局：`~/.pi/agent/extensions/sandbox.json`
-- 项目：`<cwd>/.pi/sandbox.json`（项目覆盖全局，深度合并）
-
-**配置示例**：
-
-```jsonc
-// .pi/sandbox.json
-{
-  "enabled": true,
-  "network": {
-    "allowedDomains": ["github.com", "*.github.com", "registry.npmjs.org"],
-    "deniedDomains": []
-  },
-  "filesystem": {
-    "denyRead": ["~/.ssh", "~/.aws", "~/.gnupg"],
-    "allowWrite": [".", "/tmp"],
-    "denyWrite": [".env", ".env.*", "*.pem", "*.key"]
-  }
+export function sandboxedBash(cwd: string, sandboxMount: string) {
+  return createBashToolDefinition(cwd, {
+    exposeSessionEnvironment: false,
+    spawnHook: (context) => ({
+      command: context.command,
+      cwd: `${sandboxMount}${context.cwd}`,
+      env: { PATH: context.env.PATH ?? "/usr/bin:/bin", HOME: context.env.HOME ?? "/tmp" },
+    }),
+  });
 }
 ```
 
-**字段含义**（来源：`examples/extensions/sandbox/index.ts`）：
+`spawnHook` 在 pi 注入 `PI_*` 之后运行，所以能删除它们；它是工具选项里进程内改 env/cwd 的入口。把 `operations` 换成容器 / SSH 后端才是真正的边界，官方示例见 `examples/extensions/ssh.ts` 与 `examples/extensions/gondolin/`。**hook 写错等于没隔离**：它自己就是一段放行逻辑，不会校验命令。
 
-| 字段 | 类型 | 含义 |
-|------|------|------|
-| `enabled` | `boolean` | 是否启用沙箱（默认 true） |
-| `network.allowedDomains` | `string[]` | 允许访问的域名（glob 通配符），其他全拒 |
-| `network.deniedDomains` | `string[]` | 显式拒绝的域名（即使 allow 中也拒） |
-| `filesystem.denyRead` | `string[]` | 禁止读取的路径（如 `~/.ssh`） |
-| `filesystem.allowWrite` | `string[]` | 允许写入的路径（如 `.` 和 `/tmp`） |
-| `filesystem.denyWrite` | `string[]` | 显式禁止写入的路径（优先于 allow） |
-| `ignoreViolations` | `Record<string, string[]>` | （高级）忽略特定规则违规，key 为规则类别、value 为通配符列表；用于放行已知误报。传给 `SandboxManager.initialize` |
-| `enableWeakerNestedSandbox` | `boolean` | （高级）启用宽松嵌套沙箱模式，用于 pi 自身已在另一层沙箱内运行的场景。传给 `SandboxManager.initialize` |
+## 工具进程拿到什么环境
 
-> 完整字段以 `examples/extensions/sandbox/index.ts` 的 `DEFAULT_CONFIG` + `deepMerge`（处理 `ignoreViolations` / `enableWeakerNestedSandbox`）为准；上述两类高级字段透传给 `@anthropic-ai/sandbox-runtime` 的 `SandboxManager.initialize`。
+`bash` 与 `powershell` 共用一段装配逻辑：`getShellEnv()` 先复制整个 `process.env`，`resolveSpawnContext()` 再删掉旧的 `PI_SESSION_ID` / `PI_SESSION_FILE` / `PI_PROVIDER` / `PI_MODEL` / `PI_REASONING_LEVEL`，然后按需注入（`dist/utils/shell.js`、`dist/core/tools/bash.js`）：
 
-**使用**：
+| 变量 | 值 | 备注 |
+|---|---|---|
+| 宿主全部环境变量 | `process.env` | 包括任何 `ANTHROPIC_API_KEY` 等凭据 |
+| `PI_SESSION_ID` | 当前会话 id | 每次命令执行前解析 |
+| `PI_SESSION_FILE` | 会话 JSONL 绝对路径 | 仅持久会话 |
+| `PI_PROVIDER` / `PI_MODEL` | 当前模型 | 不是路由后的上游模型 |
+| `PI_REASONING_LEVEL` | 当前推理档位 | 切换模型后下一条命令即生效 |
 
-```bash
-# 装扩展到全局
-cp -R packages/coding-agent/examples/extensions/sandbox ~/.pi/agent/extensions/sandbox
-cd ~/.pi/agent/extensions/sandbox && npm install
+测试 `bash inherits the host environment and exposes PI_* session variables` 确认 `bash` 能读到宿主自定义环境变量与 `PI_MODEL` / `PI_SESSION_ID`；另一条测试 `a spawn hook can strip environment variables and session metadata from bash` 用 `spawnHook` 把 env 收敛到只剩 `PATH`（下例保留 `PATH` 与 `HOME`）后，这些值全部不可见。**凭据放环境变量时，任何一条 `bash` 命令都能打印它**。SDK 不会设置 `AI_AGENT=pi` / `PI_CODING_AGENT=true`（那是 CLI 的行为）。`getShellEnv()` 还会在 PATH 里补上全局 `<getAgentDir()>/bin`：当前 PATH 不含它时插到最前（测试 `bash puts the process-wide agentDir/bin first on PATH even when the session has its own agentDir`），已经含它时保持原位置、不移动（测试 `bash leaves PATH alone when the process-wide agentDir/bin is already on it`）。它不属于会话的临时 `agentDir`，同一进程里任何能写它的会话都能影响其他会话执行的 `rg` / `fd` / 同名命令。启用 `bash` 时用 `spawnHook` 重写 PATH，或让容器给进程一套独立的 HOME。`grep` / `find` 在系统没有 rg/fd 时会从 GitHub Releases 下载并安装到同一个全局 `<agentDir>/bin`；`allowModelNetwork:false` 不控制工具期网络，只有 `PI_OFFLINE=1` 才挡（据源码）。
 
-# 启动（默认启用沙箱）
-pi
+## 最小隔离会话骨架
 
-# 启动时禁用沙箱
-pi --no-sandbox
-
-# 在会话中查看当前沙箱配置
-/sandbox
-```
-
-**关键限制**：
-- **仅 macOS / Linux**（其他平台会被自动禁用并提示）
-- **只覆盖 bash 工具和 `!` 命令**（不覆盖 `read`/`write`/`edit` 等其他工具）
-- Linux 还需安装 `bubblewrap`、`socat`、`ripgrep`
-- 是**示例扩展**，不是 pi 内核功能——生产用前自己审代码、自己 fork 维护
-
-## 怎么审查第三方扩展（没有内置命令）
-
-`pi` CLI **没有源码审查命令**（不要写 `pi list --details` 或 `pi inspect`——这些都不存在）。**审查 = 人工看磁盘上的源码**。
-
-### 步骤一：找到扩展磁盘位置
-
-不同 source 类型对应不同路径（来自 package-manager.ts 的 `getManagedNpmInstallPath` 等）：
-
-| source | 位置（user scope） | 位置（project scope） |
-|--------|-------------------|---------------------|
-| `npm:pkg` | `~/.pi/agent/npm/node_modules/<pkg-name>/` | `<cwd>/.pi/npm/node_modules/<pkg-name>/` |
-| `git:github.com/user/repo` | `~/.pi/agent/git/github.com/user/repo/` | `<cwd>/.pi/git/github.com/user/repo/` |
-| `/absolute/path` | 原路径（不复制） | 原路径 |
-| `./relative/path` | 相对 settings.json 目录解析 | 同 |
-
-### 步骤二：用代码编辑器审查
-
-```bash
-# 示例：审查一个 user-scope git 包
-cd ~/.pi/agent/git/github.com/<user>/<repo>
-code .   # 或你顺手的编辑器
-
-# 重点看：
-# - extensions/*.ts —— 看注册了什么工具、订阅了什么事件
-# - package.json —— 看 dependencies（有无可疑包）、postinstall 脚本
-# - skills/SKILL.md —— 模型可能据此执行操作
-```
-
-### 步骤三：在容器内先跑
-
-不放心就在 Docker 容器里装一次、跑一次：
-
-```bash
-docker run --rm -it \
-  -v "$PWD:/workspace:ro" \
-  -v pi-sandbox-home:/root/.pi/agent \
-  --entrypoint bash pi-sandbox
-
-# 容器内
-pi install npm:<untrusted-pkg>
-pi -e npm:<untrusted-pkg>
-# ...观察行为，容器销毁后不影响宿主
-```
-
-## 为什么 settings.json 没有 sandbox 字段
-
-新手常问：既然 pi 有 `packages` / `extensions` 等字段，为什么没有 `sandbox` 字段？
-
-**答案**：sandbox 是**运行时边界**，不是**配置项**。settings.json 管的是"加载什么资源 / pi 怎么表现"，而"在什么 OS 边界内运行"是由**启动 pi 的命令**（docker run、openshell sandbox create、pi -e ./sandbox 扩展）决定的——这两层正交，**不能**在 settings.json 里写"这个扩展在 sandbox 里运行"。
-
-`PackageSource` 类型定义（`settings-manager.ts`）只支持：
+每会话一个全新临时目录、内存设置、关闭一切环境发现、只开必要工具。这样跑起来的会话不会读开发机的 `~/.pi`，也不受仓库里的 `.pi/extensions` 影响：
 
 ```ts
-type PackageSource = string | {
-  source: string;
-  autoload?: boolean;       // 默认 true；false 时该包不自动加载任何资源，只有显式写了 glob 的 extensions/skills/prompts/themes 才加载
-  extensions?: string[];    // glob 过滤
-  skills?: string[];
-  prompts?: string[];
-  themes?: string[];
-};
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+
+export async function createIsolatedSession(model: Model<Api>) {
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-isolated-"));
+  const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
+  const settingsManager = SettingsManager.inMemory({ cacheWarming: "off" }, { projectTrusted: false });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: agentDir,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({
+    cwd: agentDir,
+    agentDir,
+    modelRuntime,
+    model,
+    resourceLoader,
+    settingsManager,
+    tools: ["read"],
+    sessionManager: SessionManager.inMemory(agentDir),
+  });
+  await session.bindExtensions({ mode: "print", onError: () => {} });
+  return session;
+}
 ```
 
-**没有** `sandbox` 字段。试图写 `{ "source": "...", "sandbox": {...} }` 会被 schema 忽略或拒绝——pi 不会限制该 package 的权限，仍以主进程权限运行。
+测试 `an isolated session factory runs in its own temporary directory with only allowed tools` 用同一骨架（`tools: ["bash"]`）跑通了 `realpath .`，输出等于临时 `cwd`；同时确认没有发现任何扩展 / skill / 提示词模板。`tools: ["read"]` 仍能读任意绝对路径（据 `dist/core/tools/path-utils.js` 的 `resolveReadPath`），`cwd` 不是读取边界。这个骨架隔离的是**会话级**资源：它不传 `PI_CODING_AGENT_DIR`，也不改 `getShellEnv()`，所以进程级 `<getAgentDir()>/bin` 仍在 `bash` 的 PATH 里，PATH 原本不含它时还排在最前（见上节）；要连这条路径一起隔离，必须在容器里给进程独立的 HOME，或用 `spawnHook` 重写 PATH。
 
-> 注：`autoload: false` 是"加载控制"，不是"权限沙箱"。它只决定**装进来哪些资源**（比如只装 skills 不装 extensions，减小被注入的攻击面），一旦某个 extension 被加载进来，它仍以主进程权限运行——隔离还得靠容器/VM。
+## 进程外隔离：RPC 子进程
 
-## 横向：与 project trust 的边界（常被混淆）
+`RpcClient` 在包主入口导出，用 `spawn("node", [cliPath, "--mode", "rpc", ...])` 启动一个长驻子进程，JSONL 通信，事件流与命令响应分离。它适合把不可信会话放进可随时杀掉的进程，并可配合 OS 资源限制；它**不是**文件 / 网络沙箱。
 
-[security.md](https://github.com/earendil-works/pi-coding-agent/blob/main/packages/coding-agent/docs/security.md) 第 7 行明确：
+```ts
+import { join } from "node:path";
+import { getPackageDir, RpcClient } from "@earendil-works/pi-coding-agent";
 
-> Project trust controls whether pi loads project-local settings, resources, packages, and extensions. It is not a sandbox and it does not restrict what the model can ask tools to do after you start working in a directory.
+async function runIsolatedPrompt(prompt: string): Promise<void> {
+  const client = new RpcClient({
+    cliPath: join(getPackageDir(), "dist", "cli.js"),
+    cwd: "/tmp/pi-isolated",
+  });
+  await client.start();
+  try {
+    const events = await client.promptAndWait(prompt, [], 60_000);
+    console.log(`settled with ${events.length} events`);
+  } finally {
+    await client.stop();
+  }
+}
 
-**翻译**：project trust 控制的是「是否加载项目本地 settings/资源/包/扩展」，**不是沙箱**——一旦你信任并加载，模型让工具干什么**不受 trust 限制**。
+void runIsolatedPrompt;
+```
 
-| 机制 | 解决什么 | 不解决什么 |
-|------|---------|-----------|
-| project trust | 防止「clone 一个 repo，pi 自动加载恶意 settings/扩展」 | 加载后的代码执行 |
-| sandbox（容器/VM/扩展） | 限制已加载代码的执行边界 | 不防止你信任恶意 repo |
-| **两者关系** | **互补不替代**——trust 是"输入守卫"，sandbox 是"执行边界" | — |
+子进程继承父进程的全部环境变量（据 `dist/modes/rpc/rpc-client.js` 的 `env: { ...process.env, ...this.options.env }`），所以它不是凭据边界：宿主环境里的 provider 密钥，子进程一样读得到。
 
-→ 关于 project trust 的 API，见 [sdk_doc/13-settings-manager.md §项目信任机制](../sdk_doc/13-settings-manager.md)。
+`RpcClient` 默认 `cliPath: "dist/cli.js"` 相对于子进程 `cwd`，离开包根就找不到；用 `getPackageDir()` 拼绝对路径。关闭 stdin 请求有序退出，SIGTERM / SIGHUP 也可触发；超时后再杀。`runRpcMode(runtimeHost)` 也是主入口导出，供宿主用自己的 runtime 驱动协议循环（据 `dist/modes/rpc/rpc-mode.d.ts`）。
 
-## 常见误解与陷阱
+## 关键规则
 
-1. **「我在 settings.json 写了 `sandbox: {...}` 就安全了」** ❌ 该字段不存在，写了被忽略或 schema 报错。**正确**：用 Docker / Gondolin / `examples/extensions/sandbox/` 扩展
-2. **「这个扩展我装在 `npm:untrusted-xxx` 里，是不是自动隔离？」** ❌ pi 对所有 source 一视同仁，**都装进同一个 node_modules / git 目录，都以主进程权限跑**。要隔离必须**整个 pi 进程进容器**，或装个"工具路由扩展"代理该扩展的工具
-3. **「Gondolin 装了 = 所有工具都被隔离」** ❌ 仅内置工具（`read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`）和 `!` 命令被路由。其他扩展注册的工具**仍在宿主**（见 containerization.md）
-4. **「project trust 阻止了恶意代码执行」** ❌ trust 只是"加载前确认"。一旦信任加载，扩展/skills 想干什么就干什么
-5. **「`pi -e npm:xxx` 试运行所以安全」** ❌ `-e` 只是不写 settings.json，**仍然下载安装、仍然执行**。证据：[I02 CHANGELOG v2.68 P0 #1](../../CHANGELOG.md)、`resource-loader.ts` 把 `-e` 的路径标记为 `temporary: true`，但 `temporary` scope 仍然走完整安装链路
-6. **「OpenShell 一定比 Docker 安全」** ⚠️ 不绝对。OpenShell 远端 gateway 不 bind-mount 宿主（更隔离），但近端 gateway 仍可能让本地文件暴露——看 gateway 配置
-7. **「`examples/extensions/sandbox/` 扩展覆盖所有工具」** ❌ 只覆盖 `bash` 工具和 `user_bash` 事件。`read`/`write`/`edit`/`grep`/`find`/`ls` 不受其沙箱约束（那是 Gondolin 的覆盖范围）。源码 `examples/extensions/sandbox/index.ts` 只 override `bash` 工具的 `execute`
-8. **「`pi list --details` 能看源码」** ❌ 该命令不存在。`pi list` usage 是 `pi list [--approve|--no-approve]`，无 `--details` flag、无 source 参数。审查源码要**直接看磁盘路径**（见上文「怎么审查第三方扩展」）
-9. **「在 Docker 里挂 `~/.pi/agent` 就万事大吉」** ❌ 反而**把宿主 API key 暴露给容器**。除非你明确要共享凭证，否则用 named volume（`-v pi-agent-home:/root/.pi/agent`）
-10. **「bind mount `$PWD:/workspace` 是只读的」** ❌ 默认读写。容器内的写入直接落宿主。要只读加 `:ro` 后缀，工作产出用 `docker cp` 拷出
-11. **「macOS 用户能用 bubblewrap 沙箱」** ❌ `examples/extensions/sandbox/` 在 macOS 用 `sandbox-exec`、Linux 用 `bubblewrap`。Windows / 其他平台**直接禁用**并提示 `Sandbox not supported on ${platform}`（源码 `sandbox/index.ts`）
-12. **「容器内的 settings.json 改动会写回宿主」** ⚠️ 取决于挂载。挂 named volume 不会；bind mount `~/.pi/agent` 会。CI/自动化要警惕**容器内对配置的修改影响宿主**
+- **想彻底限制 bash，只能在进程 / 容器级做**。工具白名单只是"不开门"，路径规则只是"贴封条"；一旦 `bash` 开启，它就以宿主权限执行任意命令，见 [D06](D06-protected-paths.md)。
+- **每会话独立 `agentDir` 和 `cwd`**：默认 `agentDir` 是 `~/.pi/agent`，会读真实凭据、设置、扩展与会话；隔离会话必须显式传临时目录，并用 `SettingsManager.inMemory(..., { projectTrusted: false })`。
+- **`PI_CODING_AGENT_DIR` 是进程级的全局开关，每次调用 `getAgentDir()` 时读取**（测试 `getAgentDir() reads PI_CODING_AGENT_DIR on every call, so it can be changed within a process`）。这正是不该拿它做租户隔离的原因：一改，之后所有走默认路径的组件都跟着变。创建会话时显式传 `agentDir`。
+- **容器内不要挂载 `~/.pi/agent`**：那等于把凭据、设置与会话一起交给容器；按需只挂工作目录，凭据用代理或短期令牌注入（据 `docs/containerization.md`）。
+- **扩展与包安装同权限**：扩展代码在 Pi 进程内执行；`reload()` 触发的自动安装也会执行第三方生命周期脚本，见 [I01](I01-pi-package.md)。
 
-## 变体与延伸
+## 踩坑
 
-- 扩展分发与安装 → 见 [场景 I01](I01-pi-package.md)、[场景 I02](I02-distribute-extension.md)
-- 扩展基础开发（扩展能干什么） → 见 [场景 E02](E02-extension-basics.md)
-- 拦截/确认工具调用（如 `protected-paths.ts`） → 见 [场景 D04](D04-confirm-destructive.md)
-- 项目信任机制 → 见 [sdk_doc/13-settings-manager.md §项目信任机制](../sdk_doc/13-settings-manager.md)
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `bash` 能打印 `ANTHROPIC_API_KEY` | `getShellEnv()` 继承整个 `process.env` | 凭据改走凭据存储；或 `spawnHook` 只保留白名单变量 |
+| 会话用了临时 `agentDir`，`bash` 却仍优先命中全局 `<agentDir>/bin` 里的同名程序 | `getShellEnv()` 把进程级 bin 目录放在 PATH 最前 | 用 `spawnHook` 重写 PATH；或让容器给进程独立的 HOME |
+| 内网调用 `grep` / `find` 触发 GitHub 请求 | 缺少 rg/fd 时 `ensureTool()` 下载到全局 `<agentDir>/bin`，`allowModelNetwork` 不控制 | 预装 rg/fd，或设 `PI_OFFLINE=1`（据源码） |
+| 用 `bash` 读二进制后模型看到 `U+FFFD` 和 NUL | 输出按 UTF-8 解码，非法字节被替换，NUL 保留 | 不要用 `bash` 读二进制；用专门的文件工具 |
+| 会话结束后临时目录里残留 `pi-bash-*.log` | 截断的完整输出落在主机临时文件，路径还进了模型内容 | 会话结束主动清理；敏感场景不要开 `bash` |
+| 改了 hook 的 `cwd`，文件却仍落在宿主目录 | 只改了 `cwd` 字符串，没有挂载/映射 | 用 `operations` 把执行委托进容器，或确保路径真的映射到沙箱 |
+| `cwd` 指向临时目录，`read` 仍读到了 `/etc/passwd` | 文件工具解析绝对路径，不留 cwd 边界 | 这是设计行为；用容器或受保护路径扩展，且知道后者不是边界 |
+| `RpcClient` 报找不到 `dist/cli.js` | 默认路径相对子进程 cwd | 传 `join(getPackageDir(), "dist", "cli.js")` |
+| 容器里凭据、模型、行为和宿主机不一致 | 挂载了宿主 `~/.pi/agent` 或注入了不同环境变量 | 只挂工作目录；凭据用代理替换 |
+| 无界面下依赖确认框的工具全被静默拦截 | `ctx.ui.confirm()` 恒为 `false` | 注入宿主 `uiContext` 或改用策略拦截，见 [D04](D04-confirm-destructive.md) |
+
+## 相关
+
+- 工具白名单的完整规则：[A04](A04-tool-whitelist.md) ｜ 路径限制及其边界：[D06](D06-protected-paths.md)
+- 人工审批与拦截策略：[D04](D04-confirm-destructive.md) ｜ 项目信任：[B04](B04-project-trust.md)
+- 容器与沙箱方案（包内）：`docs/containerization.md`、`docs/security.md`、`docs/rpc.md`
+- 服务端整体接线：[server-integration.md](../server-integration.md)

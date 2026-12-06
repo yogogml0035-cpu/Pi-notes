@@ -1,325 +1,182 @@
-# 场景：会话运行时切换与恢复 (F02)
+# F02 · 新建 / 切换 / 分叉会话的运行容器
 
-## 什么时候用 / 不用会怎样
+> 适用 1.8.0 ｜ 何时读：要替换当前会话（/new、/resume、/fork、import），又不想让扩展、订阅和资源生命周期错乱 ｜ 核对来源：`dist/core/agent-session-runtime.d.ts`、`src/core/agent-session-runtime.ts`、`examples/sdk/13-session-runtime.ts`、`docs/sdk.md`、`validation/src/04-sessions.test.ts`、`validation/src/15-scenario-f.test.ts`
 
-**用 `AgentSessionRuntime` 的前提**：你需要在运行时**替换活跃会话**——新建、切换历史会话、分叉、导入外部 JSONL。如果你的程序只是"一次性对话到结束"，直接用 `createAgentSession()` 就够了（见 [A01](A01-minimal-startup.md)），不需要 Runtime 这一层。
+## 目标与常见误区
 
-| 你的场景 | 用什么 | 为什么 |
-|---------|--------|--------|
-| 一次性问答 / 单条 prompt 流 | `createAgentSession()` | 简单，无额外抽象层 |
-| 需要在同一进程内多次切换会话（如 CLI `/resume`、`/new`、`/fork`） | `AgentSessionRuntime` | runtime 内部统一管理 dispose → 重建 services → 创建新 session → 触发 `session_shutdown` 事件的完整流程，避免手工拼装遗留状态 |
-| 不需要持久化、只想用内存会话测试 | `SessionManager.inMemory()` + `createAgentSession` | 见 [F01](F01-session-persistence.md) |
+`AgentSessionRuntime` 不是"多会话管理器"。它只持有一个活动 `AgentSession`，替换时先拆掉旧的，再按新的 cwd 重建 cwd 绑定的服务（资源加载器、模型运行时、设置、会话管理器），最后把新会话交给 `withSession` 回调。
 
-**不用 Runtime 自己手写切换会怎样**：①忘了 dispose 旧 session 会导致扩展 `session_shutdown` 事件不触发、abort 不执行；②忘了重建 cwd 绑定服务（settings/resourceLoader/modelRegistry）会让工具仍然在旧 cwd 下执行；③跨会话的事件订阅不会自动迁移，需要手工 unsubscribe + 重新 subscribe。
+三个最常见的误解：
 
-## 涉及 SDK
+- **以为 runtime 可以同时跑多个会话。** 它是单活动会话容器；并发租户要各自建 `AgentSession`（各自的 `SessionManager` 和 services），不是在一个 runtime 里塞多个会话。
+- **以为 `newSession()` 只是换 `SessionManager`。** 它还会重建服务并重新加载扩展；旧 `pi` 与旧 `ctx` 全部失效。
+- **以为替换后旧订阅还工作。** 订阅绑定在旧 `AgentSession` 上；替换后必须在 `setRebindSession` 里重新订阅并重新 `bindExtensions()`。
 
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `createAgentSessionRuntime(createRuntime, options)` | 创建 runtime（工厂函数存储复用） | [sdk_doc/03-agent-session-runtime.md](../sdk_doc/03-agent-session-runtime.md) |
-| `createAgentSessionServices(options)` | 工厂内创建 cwd 绑定服务 | [sdk_doc/03-agent-session-runtime.md](../sdk_doc/03-agent-session-runtime.md) |
-| `createAgentSessionFromServices(options)` | 基于服务创建 session | [sdk_doc/03-agent-session-runtime.md](../sdk_doc/03-agent-session-runtime.md) |
-| `runtime.switchSession(path, options?)` | 切换到指定历史会话（含 `cwdOverride` / `withSession` / `projectTrustContextFactory`） | 见下方方法说明 |
-| `runtime.newSession(options?)` | 新建会话（含 `parentSession` / `setup` / `withSession`） | 见下方方法说明 |
-| `runtime.fork(entryId, options?)` | 从指定 entry 分叉或克隆（`position: "before"\|"at"`，默认 `before`） | 见下方方法说明 |
-| `runtime.importFromJsonl(path, cwdOverride?)` | 从外部 JSONL 导入（复制到 session 目录后 open） | 见下方方法说明 |
-| `runtime.dispose()` | 销毁 runtime（**async**，需 await） | 见下方方法说明 |
-| `runtime.setRebindSession(callback?)` | 注册 rebind 回调，由 runtime 在每次替换后自动调用 | 见下方 rebind 机制 |
+## 它持有什么
 
-> 所有方法的完整签名以 `@earendil-works/pi-coding-agent` 的 `.d.ts` 为准。
+| 成员 | 类型 | 说明 |
+|---|---|---|
+| `session` | `AgentSession` | 当前活动会话；替换后指向新对象 |
+| `services` | `AgentSessionServices` | 当前 cwd 绑定的模型运行时、设置、资源加载器 |
+| `cwd` | `string` | 当前工作目录（来自 services） |
+| `diagnostics` | `readonly AgentSessionRuntimeDiagnostic[]` | 替换期间收集的诊断 |
+| `modelFallbackMessage` | `string \| undefined` | 选模失败提示，来自最近一次创建 |
+| `takeUnreportedDiagnostics()` | `AgentSessionRuntimeDiagnostic[]` | 取出尚未上报的诊断并标记已报 |
+| `setRebindSession(fn)` | `void` | 注册"每次替换后"回调；应在创建后立刻设置 |
+| `setBeforeSessionInvalidate(fn)` | `void` | 在 `session_shutdown` 之后、旧会话失效之前同步执行 |
+| `newSession(options?)` | `Promise<{ cancelled }>` | 新建空会话或带 `parentSession` 的会话 |
+| `switchSession(path, options?)` | `Promise<{ cancelled }>` | 打开磁盘上的会话文件并替换 |
+| `fork(entryId, options?)` | `Promise<{ cancelled, selectedText? }>` | 从条目分叉；默认 `position: "before"` |
+| `importFromJsonl(inputPath, cwdOverride?)` | `Promise<{ cancelled }>` | 导入 JSONL 文件并替换 |
+| `dispose()` | `Promise<void>` | 中止运行、派发 `session_shutdown`、失效旧上下文并释放服务 |
 
-## 三个核心机制（先理解，再写代码）
+完整签名与行为见 [sdk_doc/03](../sdk_doc/03-agent-session-runtime.md)。这里只讲"怎么用、什么时候用"。
 
-### 1. 工厂函数的"存储复用"
+## 什么时候用它
 
-`createAgentSessionRuntime` 的第一个参数是一个**工厂函数**，会被**存储**并在后续每次 `newSession` / `switchSession` / `fork` / `importFromJsonl` 中**重新调用**。工厂内部负责重建 cwd 绑定服务（因为 cwd 可能随会话切换而变化）。
+| 场景 | 选择 |
+|---|---|
+| 只跑一轮，或固定一个会话 | `createAgentSession()`，不需要 runtime |
+| 需要 `/new`、`/resume`、`/fork`、import，且扩展生命周期要正确 | `AgentSessionRuntime` |
+| 多个并发租户，每个租户一个固定会话 | 每个租户一个 `AgentSession` + 各自 `SessionManager`；不要共用一个 runtime |
+| 多个并发租户，每个都可能随时替换会话 | 每个租户一个 runtime，各自持有 services |
 
-工厂收到的参数：
-
-```ts
-type CreateAgentSessionRuntimeFactory = (options: {
-  cwd: string;                    // 当前有效 cwd（switchSession 可能带来新 cwd）
-  agentDir: string;               // Pi 配置目录（~/.pi/agent）
-  sessionManager: SessionManager; // 本次目标 SessionManager
-  sessionStartEvent?: SessionStartEvent;   // 传给扩展的 session_start 元数据
-  projectTrustContext?: ProjectTrustContext; // switchSession 时由 options.projectTrustContextFactory 产生
-}) => Promise<CreateAgentSessionRuntimeResult>;
-```
-
-返回值必须**同时**返回 `session` 和 `services`（否则后续替换无法更新 `_services`）。
-
-### 2. 替换流程（每次 newSession / switchSession / fork / importFromJsonl 都跑）
-
-统一走以下流程：
-
-```
-emitBeforeSwitch / emitBeforeFork
-   ↓ cancelled=true → 直接返回 { cancelled: true }，不做任何改动
-teardownCurrent(reason, targetSessionFile)
-   ├─ session.abort()  ← 让进行中的 turn（含工具结果）持久化到旧 session 后再替换
-   ├─ emit session_shutdown 事件（扩展可清理状态）
-   ├─ beforeSessionInvalidate?.() 回调（宿主 UI 拆除）
-   └─ session.dispose()  ← 取消进行中的 retry/compaction/agent
-apply(await createRuntime({...}))
-   ├─ 重建 cwd 绑定服务
-   └─ 创建新 AgentSession
-finishSessionReplacement(withSession?)
-   ├─ rebindSession?.(this.session)  ← 你注册的 rebind 回调
-   └─ withSession?.(replacedCtx)    ← options 传入的回调
-```
-
-**关键点**：
-- `session.dispose()` 在 `teardownCurrent` 内部调用，所以切换前**不需要**自己 dispose
-- 扩展不会自动迁移到新 session——必须在 rebind 回调里 `runtime.session.bindExtensions(...)` 重新绑定
-- 事件订阅**完全不会迁移**——subscribe 是绑在具体 `AgentSession` 实例上的
-
-### 3. Rebind 机制（不是 SDK 自动，是"你注册 + runtime 调用"）
-
-`setRebindSession(callback)` **只是注册**回调。runtime 在 `finishSessionReplacement` 内部**自动调用**这个回调，传入新的 `session`。
-
-回调内通常做两件事：
-1. **重新绑定扩展**：`session.bindExtensions(...)`（扩展上下文需要指向新 session）
-2. **重新订阅事件**：先 `unsubscribe()` 旧 session 的订阅，再对新 session 调 `session.subscribe(...)`
-
-> 注意：`setRebindSession` **不直接管事件订阅**——它只是个钩子。事件订阅的迁移是调用方在回调内的责任。详见 sdk.md。
-
-## 核心代码
+## 最小骨架
 
 ```ts
+import { join } from "node:path";
 import {
+  type CreateAgentSessionRuntimeFactory,
+  createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
-  createAgentSessionFromServices,
+  type ExtensionCommandContextActions,
   SessionManager,
-  getAgentDir,  // ← 用 getAgentDir() 取代硬编码 "~/.pi/agent"（避免绕过 PI_CODING_AGENT_DIR/piConfig 配置）
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-// 1. 创建 Runtime
-//    factory 会被存储，在每次 newSession / switchSession / fork / import 中重新调用
-const runtime = await createAgentSessionRuntime(
-  async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
-    const services = await createAgentSessionServices({ cwd, agentDir });
-    const result = await createAgentSessionFromServices({
-      services,
-      sessionManager,
-      sessionStartEvent,
-    });
-    // 必须返回 session + services + diagnostics + modelFallbackMessage（runtime 在 apply() 时会更新这四个字段）
-    return { ...result, services, diagnostics: services.diagnostics };
-  },
-  {
-    cwd: process.cwd(),
-    agentDir: getAgentDir(),
-    // 初始 session：有历史就续最近的，没有就新建（等同 create）
-    sessionManager: SessionManager.continueRecent(process.cwd()),
-  },
-);
+declare const agentDir: string;
+declare const cwd: string;
 
-// 2. 注册 rebind 回调（在每次替换后被自动调用）
-let unsubscribe: (() => void) | undefined;
-const extensionBindings = { /* 你的扩展绑定 */ } as any;
-
-const rebind = async (session: AgentSession) => {
-  // 2a. 重新绑定扩展
-  await session.bindExtensions(extensionBindings);
-  // 2b. 重新订阅事件（先退订旧的，再订新的）
-  unsubscribe?.();
-  unsubscribe = session.subscribe((event) => {
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      process.stdout.write(event.assistantMessageEvent.delta);
-    }
+const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd: sessionCwd, sessionManager, sessionStartEvent }) => {
+  const services = await createAgentSessionServices({
+    cwd: sessionCwd,
+    agentDir,
+    settingsManager: SettingsManager.inMemory({ cacheWarming: "off" }, { projectTrusted: false }),
+    resourceLoaderOptions: {
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
   });
+  return {
+    ...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent })),
+    services,
+    diagnostics: services.diagnostics,
+  };
 };
-runtime.setRebindSession(rebind);
-await rebind(runtime.session);  // 首次手动触发一次
 
-// 3. 切换会话——cwdOverride 可选（用于跨项目导入同事的 session）
-await runtime.switchSession("/path/to/other-session.jsonl", {
-  cwdOverride: "/my/project",           // 可选：覆盖 session header 里的 cwd
-  withSession: async (ctx) => {         // 可选：替换完成后的回调（rebind 之后）
-    await ctx.sendUserMessage("切换完成");
-  },
+const runtime = await createAgentSessionRuntime(createRuntime, {
+  cwd,
+  agentDir,
+  // SessionManager.create(cwd) 不读取上面的 agentDir：不传第二个参数时会落到全局默认
+  // agent 目录（~/.pi/agent/sessions），租户会话就混进了全局目录。
+  sessionManager: SessionManager.create(cwd, join(agentDir, "sessions")),
 });
 
-// 4. 新建会话——parentSession 可选，setup 在新 session 创建后执行
-const result = await runtime.newSession({
-  parentSession: runtime.session.sessionFile,  // 可选：把当前 session 作为父分支
-  setup: async (sm) => {                        // 可选：新 session 初始化（如注入 system message）
-    // sm 是新的 SessionManager，可以读 sm.buildSessionContext()
-  },
+/** 扩展命令里的会话方法接到这个运行时：替换会话的三个走 runtime，其余三个走它当前的 session。
+ *  每个方法都在调用时才读 runtime.session，因为替换会换掉它。先声明，再绑定。 */
+const commandContextActions: ExtensionCommandContextActions = {
+  waitForIdle: () => runtime.session.waitForIdle(),
+  newSession: (options) => runtime.newSession(options),
+  fork: (entryId, options) => runtime.fork(entryId, options),
+  navigateTree: (targetId, options) => runtime.session.navigateTree(targetId, options),
+  switchSession: (sessionPath, options) => runtime.switchSession(sessionPath, options),
+  reload: () => runtime.session.reload(),
+};
+
+runtime.setRebindSession(async (session) => {
+  session.subscribe((event) => {
+    if (event.type === "agent_settled") console.log("settled", event.aborted);
+  });
+  await session.bindExtensions({ mode: "print", commandContextActions, onError: (error) => console.error(error.event, error.error) });
 });
-if (result.cancelled) {
-  console.log("切换被 session_before_switch 扩展取消");
-}
-
-// 5. 分叉——position 默认 "before"，传 "at" 时是"克隆当前 entry"
-await runtime.fork("entry-uuid", { position: "before" });  // 从这条 user message 之前分叉
-await runtime.fork("entry-uuid", { position: "at" });      // 克隆整条会话到 entry 处
-
-// 6. 导入外部 JSONL（会被复制到当前 sessionDir 下）
-await runtime.importFromJsonl("/external/path.jsonl");
-
-// 7. 清理——dispose 是 async，必须 await！
-//    不 await 会让 session_shutdown 事件来不及触发，扩展拿不到清理机会
-await runtime.dispose();
-unsubscribe?.();
+await runtime.session.bindExtensions({ mode: "print", commandContextActions });
 ```
 
-## 方法详解
+`setRebindSession` 只在**替换后**被调用；初始会话要像 `runtime.session.bindExtensions(...)` 那行一样自己绑定一次。两处都要传 `commandContextActions`：`createAgentSessionRuntime` 与 `createAgentSession` 一样不会自己接入，不传时扩展里的 `/new`、`/fork`、`/resume`、`/reload` 是不报错的空操作（见 [07](../sdk_doc/07-extensions-api.md)）。上面的映射——`newSession` / `fork` / `switchSession` 指向 runtime，`waitForIdle` / `navigateTree` / `reload` 指向 `runtime.session`——在初始绑定和每次替换后都生效（测试 `wired to an AgentSessionRuntime, the six command-context methods work after the initial bind and after every replacement`）。`createAgentSessionServices` 的默认设置会信任 cwd、发现项目资源；服务端应像上例一样显式传内存设置与 `no*` 开关（见 [B02](B02-settings.md)、[B04](B04-project-trust.md)）。
 
-### `runtime.switchSession(sessionPath, options?)`
+`SessionManager.create(cwd)` 只用**全局默认 agent 目录**（环境变量 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`）推导会话目录，不读取 runtime 或 `createAgentSessionServices` 的 `agentDir` 选项。服务端要把租户会话留在自己的目录，必须像上例一样显式传 `join(agentDir, "sessions")`（测试 `SessionManager.create(cwd) uses the global agent dir unless an explicit sessionDir is given`）；这也让后续 `newSession()` / `fork()` 沿用同一个自定义目录（测试 `a runtime built on a SessionManager with an explicit sessionDir keeps that directory for newSession() and fork()`）。
 
+反过来，**从内存会话 `switchSession()` 到一个落盘的会话之后，不要接着 `newSession()`**。`switchSession()` 打开文件时沿用的是**当前**会话的自定义目录，不是那个文件所在的目录（据 `dist/core/agent-session-runtime.js` 的 `switchSession`）；内存会话没有自定义目录，于是接着 `newSession()` 新建的会话落进全局默认目录，真实机器上是 `~/.pi/agent/sessions`（测试 `after switchSession() from an in-memory session, newSession() writes the new session into the default agent directory`）。要在同一个运行时里既切换又新建，就像上例那样从带显式目录的落盘会话起步：那样 `switchSession()` 把目录带给打开的会话，之后的 `newSession()` 留在同一个目录里（据同一处源码）。
 
-| 参数 | 类型 | 含义 |
-|------|------|------|
-| `sessionPath` | `string` | 目标 JSONL 路径（绝对或相对均可，内部 resolvePath） |
-| `options.cwdOverride?` | `string` | 覆盖 session header 里的 cwd（典型场景：把同事的 session 导入自己项目，强制用你的 cwd） |
-| `options.withSession?` | `(ctx: ReplacedSessionContext) => Promise<void>` | 替换完成**之后**（rebind 之后）触发的回调。`ctx` 除 `sendUserMessage()` 外，还能 `sendMessage(message, options?)`（发 custom 消息，支持 `triggerTurn` / `deliverAs: steer\|followUp\|nextTurn`），并继承 `ExtensionCommandContext`（可访问 `pi` / `cwd` / `sessionManager` 等扩展上下文）。详见源码 `extensions/types.ts` 的 `ReplacedSessionContext` 定义 |
-| `options.projectTrustContextFactory?` | `(cwd: string) => ProjectTrustContext` | 当目标 cwd 不在当前信任列表里时，按需构造信任上下文。一般场景用不到，详见 [B04-project-trust.md](B04-project-trust.md) |
+## 替换期间发生了什么
 
-**内部流程**：emitBeforeSwitch("resume") → `SessionManager.open(sessionPath, undefined, cwdOverride)` → `assertSessionCwdExists`（cwd 不存在时抛 `MissingSessionCwdError`） → teardownCurrent → apply(createRuntime) → finishSessionReplacement。
+四个替换方法共用一条流水线：
 
-**返回**：`{ cancelled: boolean }`。`cancelled=true` 表示扩展 `session_before_switch` 返回了 `{ cancel: true }`。
+1. 先派发 `session_before_switch` / `session_before_fork`（可 `cancel`）。
+2. `teardownCurrent()`：`await session.abort()` → 派发 `session_shutdown`（reason 为 `new` / `resume` / `fork`）→ `beforeSessionInvalidate` → `session.dispose()`。
+3. 用目标 cwd 重新 `createRuntime()`；创建失败会向调用方传播，旧会话已经拆掉，不会回滚。
+4. `finishSessionReplacement()`：调用 `setRebindSession` 的回调，再调用本次的 `withSession(ctx)`。
 
-### `runtime.newSession(options?)`
-
-
-| 参数 | 类型 | 含义 |
-|------|------|------|
-| `options.parentSession?` | `string` | 把当前 session 文件路径写入新 session header 的 `parentSession` 字段，形成父子关系（不复制内容） |
-| `options.setup?` | `(sessionManager: SessionManager) => Promise<void>` | 新 session 创建后、rebind 前执行。典型用法：读取 `sessionManager.buildSessionContext()` 获取初始 messages，或注入自定义 system message |
-| `options.withSession?` | `(ctx: ReplacedSessionContext) => Promise<void>` | 同 switchSession |
-
-**SessionManager 选择**：当前 session 持久化 → `SessionManager.create(cwd, sessionDir)`；当前 inMemory → `SessionManager.inMemory(cwd)`。
-
-> **A05 横向陷阱**：`SessionManager.inMemory(cwd)` 不会传染 process.cwd，但前提是上层 runtime 的 `this.cwd` 是调用方显式传入的。如果 `createAgentSessionRuntime` 时 cwd 写了 `process.cwd()`，后续 newSession 会一直沿用这个值，自定义组件 SDK 不会回填 cwd。详见 [A05](A05-custom-cwd.md)。
-
-### `runtime.fork(entryId, options?)`
-
-
-| 参数 | 类型 | 含义 |
-|------|------|------|
-| `entryId` | `string` | 分叉点 entry 的 id |
-| `options.position?` | `"before" \| "at"` | **默认 `before`**。`before` 要求 entry 是 user message，从该 user message 之前分叉出新分支（保留该 user message 作为新分支起点）；`at` 是"克隆"语义——从该 entry 处复制整条会话 |
-| `options.withSession?` | 同上 | 同上 |
-
-**触发事件**：`session_before_fork`（不是 `session_before_switch`）。扩展返回 `{ cancel: true }` 可取消。
-
-> **注意**：`SessionBeforeForkResult` 类型里还有一个 `skipConversationRestore?: boolean` 字段（types.ts:1107-1110），但它当前是**保留位（Reserved for future）**——runtime 的 `emitBeforeFork` 只读 `result?.cancel`，**完全忽略** `skipConversationRestore`（agent-session-runtime.ts:150-165）。官方 `docs/extensions.md:444` 也明确标注 "Reserved for future conversation restore control"。写了 `{ skipConversationRestore: true }` **没有任何效果**（静默失败），不要当成可用功能。
-
-**返回**：`{ cancelled: boolean; selectedText?: string }`。`selectedText` 只在 `position="before"` 时有值，是被分叉 user message 的文本（用于 UI 回填输入框）。
-
-### `runtime.importFromJsonl(inputPath, cwdOverride?)`
-
-
-| 参数 | 类型 | 含义 |
-|------|------|------|
-| `inputPath` | `string` | 外部 JSONL 路径 |
-| `cwdOverride?` | `string` | 覆盖目标 session 的 cwd |
-
-**内部流程**：
-1. `resolvePath(inputPath)` + `existsSync` 校验 → 不存在抛 `SessionImportFileNotFoundError`
-2. 如果 sessionDir 不存在：`mkdirSync(sessionDir, { recursive: true })` 创建
-3. 计算 `destinationPath = join(sessionDir, basename(resolvedPath))`
-4. emitBeforeSwitch("resume", destinationPath) —— **可被取消**
-5. 如果 `resolve(destinationPath) !== resolvedPath`（即源文件不在 sessionDir 内）：`copyFileSync` 复制
-6. `SessionManager.open(destinationPath, sessionDir, cwdOverride)`
-7. `assertSessionCwdExists` + teardown + apply + finishSessionReplacement
-
-> **陷阱**：源文件名冲突时会被**直接覆盖**（`copyFileSync` 无 `flag: "wx"`）。如果 sessionDir 下已有同名文件，原始内容会丢失。命名建议带时间戳或 uuid。
-
-### `runtime.dispose()`
-
-
-**签名**：`async dispose(): Promise<void>`（**必须 await**）
-
-**流程**：emit `session_shutdown` reason="quit" → `beforeSessionInvalidate?.()` → `session.dispose()`。
-
-> **F04 横向陷阱**：`session.dispose()` 内部会调 `agent.abort()`（见 [F04](F04-abort-session.md)）。**不 await `runtime.dispose()` 会让扩展 `session_shutdown` 处理器来不及完成**——返回的 Promise 被 caller 忽略时，emit 的 await chain 会被截断。
-
-## 完整签名速查表
+`withSession` 拿到的是**新会话的** `ReplacedSessionContext`：可以读新 `sessionManager`、发消息、执行 `newSession` / `fork` / `switchSession`。旧 `pi` / `ctx` 在这里已经 stale，访问会抛含 `stale` 的错误（测试 `an extension ctx captured before runtime replacement throws stale afterwards`、`a captured pi and ctx throw stale after ctx.switchSession()`）。
 
 ```ts
-// 工厂类型
-type CreateAgentSessionRuntimeFactory = (options: {
-  cwd: string;
-  agentDir: string;
-  sessionManager: SessionManager;
-  sessionStartEvent?: SessionStartEvent;
-  projectTrustContext?: ProjectTrustContext;
-}) => Promise<CreateAgentSessionRuntimeResult>;
+import type { AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
 
-interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResult {
-  services: AgentSessionServices;
-  diagnostics: AgentSessionRuntimeDiagnostic[];
-}
+declare const runtime: AgentSessionRuntime;
 
-// 创建函数
-function createAgentSessionRuntime(
-  createRuntime: CreateAgentSessionRuntimeFactory,
-  options: {
-    cwd: string;
-    agentDir: string;
-    sessionManager: SessionManager;
-    sessionStartEvent?: SessionStartEvent;
+const result = await runtime.newSession({
+  withSession: async (ctx) => {
+    // 旧 ctx 已失效；这里用的是新会话的上下文。
+    ctx.sessionManager.getEntries();
+    await ctx.sendMessage({ customType: "biz.marker", content: "new session", display: true });
   },
-): Promise<AgentSessionRuntime>;
-
-// AgentSessionRuntime 关键成员
-class AgentSessionRuntime {
-  get session(): AgentSession;          // 当前 session（每次替换后变化）
-  get services(): AgentSessionServices; // 当前 cwd 绑定服务
-  get cwd(): string;                    // 当前有效 cwd（= services.cwd）
-  get diagnostics(): readonly AgentSessionRuntimeDiagnostic[];
-  get modelFallbackMessage(): string | undefined;
-
-  setRebindSession(cb?: (session: AgentSession) => Promise<void>): void;
-  setBeforeSessionInvalidate(cb?: () => void): void;  // UI 拆除用，同步（主要供 TUI/CLI 宿主拆除扩展组件，Web/纯 SDK 集成一般用不到）
-
-  switchSession(path, options?): Promise<{ cancelled: boolean }>;
-  newSession(options?): Promise<{ cancelled: boolean }>;
-  fork(entryId, options?): Promise<{ cancelled: boolean; selectedText?: string }>;
-  importFromJsonl(inputPath, cwdOverride?): Promise<{ cancelled: boolean }>;
-  dispose(): Promise<void>;  // ★ async
-}
+});
+if (result.cancelled) console.log("cancelled by session_before_switch");
 ```
 
-> **`diagnostics` 和 `modelFallbackMessage` 读了干嘛**：`diagnostics` 是 `AgentSessionRuntimeDiagnostic[]`（含 `type: "info"\|"warning"\|"error"` + `message`），services 创建时的非致命问题（未知 flag、provider 注册失败等）都进这里；`modelFallbackMessage` 是模型回退提示（如 "Could not restore model X/Y. Using Z/W"）。**宿主应在每次创建/切换后读这两个字段**，向用户展示 warning/error 和模型回退提示——它们不会自动上报，你不读用户就看不到。
+## 方法行为表
 
-## Session 相关事件（扩展层）
+| 方法 | 取消点 | 旧会话事件 | 新会话 `session_start.reason` | 备注 |
+|---|---|---|---|---|
+| `newSession({ parentSession?, setup?, withSession? })` | `session_before_switch` | `session_shutdown: new` | `new` | 文件版新建文件，内存版仍是内存版；`setup` 可在绑定前写入条目 |
+| `switchSession(path, { cwdOverride?, withSession? })` | `session_before_switch` | `session_shutdown: resume` | `resume` | **不校验文件存在**：路径打错会静默换成空会话，cwd 变成 `process.cwd()`；cwd 记录不存在时抛 `MissingSessionCwdError`，`cwdOverride` 用于改工作目录 |
+| `fork(entryId, { position?, withSession? })` | `session_before_fork` | `session_shutdown: fork` | `fork` | 默认 `before`：entry 必须是 user 消息；`at` 可停在任何条目 |
+| `importFromJsonl(path, cwdOverride?)` | `session_before_switch` | `session_shutdown: resume` | `resume` | 文件不存在抛 `SessionImportFileNotFoundError`；cwd 解析失败抛 `MissingSessionCwdError`；**要求持久化会话管理器**，in-memory runtime 会抛 `ENOENT: mkdir ''` |
+| `dispose()` | 无 | `session_shutdown: quit` | — | 与 `AgentSession.dispose()` 不同：它派发 shutdown 并等待凭据落盘 |
 
+## 关键规则
 
-| 事件 | 触发时机 | payload 关键字段 | 可取消 |
-|------|---------|-----------------|--------|
-| `session_start` | 每次 session 创建（startup/reload/new/resume/fork） | `reason`、`previousSessionFile?` | 否 |
-| `session_before_switch` | newSession / switchSession / importFromJsonl 之前 | `reason: "new"\|"resume"`、`targetSessionFile?` | **是**（返回 `{ cancel: true }`） |
-| `session_before_fork` | fork 之前 | `entryId`、`position` | **是** |
-| `session_shutdown` | teardownCurrent / dispose 时 | `reason: "quit"\|"reload"\|"new"\|"resume"\|"fork"`、`targetSessionFile?` | 否 |
+- **`SessionManager.create(cwd)` 不继承 runtime 的 `agentDir`。** 不传第二个参数时它会用全局默认 agent 目录（`PI_CODING_AGENT_DIR` 或 `~/.pi/agent`）；服务端必须显式传 `join(agentDir, "sessions")`（测试 `SessionManager.create(cwd) uses the global agent dir unless an explicit sessionDir is given`）。
+- **`switchSession()` 不校验目标路径存在，`importFromJsonl()` 会校验。** `switchSession()` 对不存在的文件会生成一个空会话，并把 cwd 回退为 `process.cwd()`，调用仍返回 `{ cancelled: false }`（测试 `switchSession() on a missing path silently creates an empty session in process.cwd()`）；调用前自己 `existsSync`。`importFromJsonl()` 对不存在的文件抛 `SessionImportFileNotFoundError`（见 [03](../sdk_doc/03-agent-session-runtime.md)）；它要求持久化会话管理器，in-memory runtime 会抛 `ENOENT`（测试 `importFromJsonl() on an in-memory runtime throws ENOENT for the empty session dir`）。
+- **替换后必须重新订阅并重新绑定扩展。** 旧 `AgentSession` 被 `dispose()` 断开；新会话没有旧订阅，`session_start` 也不会自动重放给旧 `pi`（`setRebindSession` 是官方钩子）。
+- **替换是破坏性的。** `teardownCurrent()` 先 `await session.abort()`；运行中调用 `newSession()` 会中止当前运行。不要在希望当前回答跑完时替换（测试 `runtime.newSession() during a run aborts the old run and makes the new session active`）。
+- **创建失败没有回滚。** 旧会话已拆掉；先验证路径、cwd 与凭据，再调用替换方法（源码注释明说错误向调用方传播）。
+- **`withSession` 与 `setRebindSession` 的顺序固定：** 先 rebind（订阅与扩展），后 `withSession`。两个回调里都不要再使用旧 `pi` / `ctx`。
+- **`dispose()` 会派发 `session_shutdown: quit`。** 直接 `session.dispose()` 不会；长驻进程退出前应调用 `runtime.dispose()` 或手动派发（测试 `AgentSessionRuntime.dispose() emits session_shutdown for the active session`）。
+- **runtime 不负责多租户并发。** 它持有单活动会话；并发会话请建多个 `AgentSession` 或每个租户一个 runtime。
 
-> 详见 [04-events.md](../sdk_doc/04-events.md)。
+## 踩坑
 
-**派发层归属（重要）**：上述四个 session 事件（`session_start` / `session_before_switch` / `session_before_fork` / `session_shutdown`）**全部只在扩展层 `pi.on(...)` 派发**，`session.subscribe(...)` 一个都收不到。`session_start` 由 `extensionRunner.emit(this._sessionStartEvent)` 派发（agent-session.ts:2253），从未走 `this._emit()`；subscribe 层的 `AgentSessionEvent` 类型联合（agent-session.ts:141-183）里根本没有这四个事件类型。
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 替换会话后收不到任何事件 | 订阅还挂在旧会话上 | 在 `setRebindSession` 里重新 `subscribe` |
+| 替换后扩展报 `stale` | 旧 `pi` / `ctx` 已失效 | 逻辑搬进 `withSession` / `setRebindSession` 的新上下文 |
+| `newSession()` 卡住不返回 | 当前运行中的工具不响应 abort signal | 工具必须响应 `signal`；否则 `teardownCurrent` 的 `await session.abort()` 一直等 |
+| `switchSession()` 报 cwd 不存在 | 会话 header 的工作目录被删除或改名 | 传 `cwdOverride`，或先 `fork` 到现有目录 |
+| `switchSession("typo.jsonl")` 后会话变空、cwd 也变成进程 cwd | 路径不存在时 `SessionManager.open()` 生成新会话并用 `process.cwd()` | 调用前 `existsSync(path)`，或用 `resume` 的发现结果 |
+| in-memory runtime 调 `importFromJsonl()` 抛 `ENOENT: no such file or directory, mkdir ''` | 内存会话的 `getSessionDir()` 是空串 | 用持久 `SessionManager` 创建 runtime，或先 `switchSession` 到文件 |
+| `fork(entryId)` 抛 `Invalid entry ID for forking` | 默认 `position: "before"` 要求 entry 是 user 消息 | 用 `position: "at"`，或改用 user 消息的 id |
+| 导入后会话的 cwd 不存在，`importFromJsonl()` 抛 `MissingSessionCwdError` | 被导入文件的 header cwd 在本地已不存在 | 传 `cwdOverride` 指向现有目录 |
+| 服务重启后会话文件不见了 | 内存版 `newSession` 仍然是内存版 | 需要持久化就用 `SessionManager.create(cwd, sessionDir)` 创建 runtime，并让 `sessionDir` 落在该租户的 `agentDir` 下；不传 sessionDir 会落到全局默认 agent 目录（`~/.pi/agent/sessions`） |
 
-**subscribe 层怎么感知 session 切换**：只能靠 rebind 回调——在新 session 上重新 `session.subscribe(...)` 订阅 agent 类事件（如 `agent_settled`、`message_*`）。但 session_* 本身永远拿不到。这是 SDK 多层架构的静默失败坑：在 subscribe 回调里写 `if (e.type === "session_start") ...` 不会报错，只是永远不命中。详见 [04-events.md](../sdk_doc/04-events.md) 的同名陷阱。
+## 相关
 
-## 常见误期待与陷阱
-
-1. **"切换后我的 subscribe 还有效"**——错。subscribe 绑在具体 AgentSession 实例上，切换后旧订阅对新 session 无效，且旧 session dispose 后不会再触发任何事件。必须在 rebind 回调里退订旧的 + 订阅新的。推荐在新 session 的 subscribe 中监听 `agent_settled` 作为 session 完全稳定的信号——比 `agent_end` 更可靠（retry 场景下 `agent_end` 会提前触发）。
-2. **"dispose 是同步的"**——错。`dispose()` 返回 Promise，必须 await。不 await 会让 `session_shutdown` 扩展事件来不及完成。
-3. **"agentDir 必须用 getAgentDir()，不能写字面 `~/.pi/agent`"**——部分对，但**原因和直觉相反**。Node 的 fs 确实不展开 `~`，但 SDK 全程走 `resolvePath` → `normalizePath`，后者默认 `expandTilde ?? true`（paths.ts:66-72）**会展开 `~`**，所以传 `~/.pi/agent` 给 `createAgentSessionServices`（agent-session-services.ts:139）能正常工作，**不会失败**。真正该用 `getAgentDir()` 的原因是：它会读 `PI_CODING_AGENT_DIR` 环境变量覆盖（config.ts:516），且 `CONFIG_DIR_NAME` 可被 `pkg.piConfig.configDir` 改成非 `.pi`（config.ts:491）。**硬编码 `~/.pi/agent` 会绕过这两层配置**——用户改了环境变量或 piConfig，你的代码还指向旧路径。
-4. **"fork 的 position 参数无所谓"**——错。`before` 要求 entry 是 user message（否则抛 "Invalid entry ID for forking"）；`at` 是克隆语义，对任何 entry 类型都可用。
-5. **"importFromJsonl 会校验目标文件是否已存在"**——错。`copyFileSync` 默认覆盖，同名文件会被冲掉。
-6. **"扩展会自动迁移到新 session"**——错。必须在 rebind 回调里 `session.bindExtensions(...)` 重新绑定。
-7. **"newSession 不会触发 session_before_switch"**——错。newSession 经由 `emitBeforeSwitch("new")`，**会**触发 `session_before_switch` 事件，扩展可返回 `{ cancel: true }` 取消。
-8. **"runtime.cwd 会随 switchSession 自动变化"**——对。但前提是 `cwdOverride` 或目标 session header 里有 cwd；都没有时会降级到 `process.cwd()`。
-9. **"`agent_end` 是 session 完全稳定的信号"**——不完全对。`agent_end` 在 retry 场景下会提前触发（`willRetry: true`）。**`agent_settled`** 才是「所有 retry / compaction / steer 队列消费完毕」的真正稳定信号，两层都派发。
-
-## 变体与延伸
-
-- 持久化策略 / SessionManager 基础 → 见 [F01](F01-session-persistence.md)
-- abort 行为与 dispose 内部机制 → 见 [F04](F04-abort-session.md)
-- steer 与 session 状态查询 → 见 [F05](F05-steer-session.md)
-- 多 Agent 协作中的 session 切换 → 见 [H06](H06-multi-agent.md)
-- 子 Agent 调度 → 见 [I05](I05-subagent.md)
-- 自定义 cwd 与 inMemory 默认值陷阱 → 见 [A05](A05-custom-cwd.md)
-- 完整 API 参考 → 见 [sdk_doc/03-agent-session-runtime.md](../sdk_doc/03-agent-session-runtime.md)
+- `AgentSessionRuntime` 的逐成员 API 表：[sdk_doc/03](../sdk_doc/03-agent-session-runtime.md)
+- 持久化与恢复的实现细节：[F01](F01-session-persistence.md)
+- 中止运行与队列：[F04](F04-abort-session.md)、[F05](F05-steer-session.md)
+- 服务端的资源与信任边界：[A05](A05-custom-cwd.md)、[B04](B04-project-trust.md)
+- 官方运行示例：`examples/sdk/13-session-runtime.ts`

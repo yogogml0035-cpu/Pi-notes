@@ -1,311 +1,176 @@
-# 场景：自定义 Skill (C01)
+# C01 · 加载 / 过滤 / 内联定义 Skill
 
-## 什么时候用 / 不用会怎样
+> 适用 1.8.0 ｜ 何时读：要给宿主加 skill、给模型一份"按需加载的说明书"，或排查 skill 没进提示词、`/skill:name` 不展开 ｜ 核对来源：`docs/skills.md`、`docs/security.md`（项目信任保护哪些资源）、`examples/sdk/04-skills.ts`、`dist/core/skills.d.ts`、`dist/core/resource-loader.d.ts`、`dist/core/package-manager.js`（默认发现目录）、`validation/src/12-scenario-c.test.ts`
 
-**适合**：当你需要让 Agent 在特定项目中遵循一套专门的工作流、编码规范、领域知识时——例如「本项目所有 API 都要走 /v2 前缀」「数据库 schema 在这里」「部署流程是 X→Y→Z」。Skill 把这些指令以 Markdown 形式注入系统提示词的索引区，Agent 按需用 read tool 读取正文。
+## 目标与常见误区
 
-**不适合**：
-- 简单单条指令 → 用 `systemPrompt` 直接写一行就够，不必包一个 SKILL.md
-- 需要在运行时动态切换的指令 → Skill 是会话启动时加载的，不能中途换；考虑 [E05-input-transform](E05-input-transform.md)
-- 大段参考数据（schema、API 文档）→ Skill 索引只放摘要，正文仍占 context；数据量大时用 [G01-context-injection](G01-context-injection.md) 按需注入
+Skill 是"模型先看到目录，需要时自己读正文"的机制：提示词里只有名字、描述和路径，`SKILL.md` 正文留在磁盘上。四个最容易带错的假设：
 
-**不用会怎样**：Agent 只能凭通用知识 + 当前对话上下文猜项目约定，容易绕过规范、反复用工具探查已知信息。一次简单查询可能多消耗 5+ 次工具调用。
+- 以为 skill 全文会被拼进系统提示词。实际只列 `name / description / location`；正文由模型用 `read` 或 `bash` 去读。
+- 以为 `noSkills: true` 会关掉一切 skill。它只关掉**自动发现**；显式传入的 `additionalSkillPaths` 和 `skillsOverride` 仍然生效（测试 `noSkills stops skill discovery but additionalSkillPaths still load`、`skillsOverride can replace discovery with an inline skill`）。
+- 以为项目里的 `<cwd>/.pi/skills` 总会加载。它只在项目被信任时才会被发现。
+- 以为 `disable-model-invocation: true` 是禁用技能。它只是不把 skill 广告给模型，`/skill:name` 仍会展开正文（测试 `disable-model-invocation hides a skill from the prompt but /skill:name still expands it`）。
 
-## 默认行为（不传 `skillsOverride` 时）
+## Skill 文件与发现规则
 
-`createAgentSession` 不显式传 `resourceLoader` 时，SDK 内部 `new DefaultResourceLoader(...)` 会自动发现 Skill。实际由 `packageManager.resolve()` 收集所有路径后合并传给 `loadSkills({ includeDefaults: false })`，收集顺序（受信任门槛的标注）：
+一个 skill 是一个含 `SKILL.md` 的目录。frontmatter 里 pi 实际消费三个字段（其余字段只解析、不参与路由）：
 
-1. **项目目录** `<cwd>/.pi/skills/`（project scope，**受项目信任门槛控制**——见下方专节）
-2. **`.agents/skills/` 祖先目录链**（project scope，受 projectTrusted 控制）：packageManager 沿 cwd 向上收集 `.agents/skills/` 目录，**直到命中 git repo root（`.git`）就停**（不在 git 仓库则一直向上到文件系统根）
-3. **用户全局** `~/.pi/agent/skills/`（user scope，不受信任门槛控制）
-4. **用户全局** `~/.agents/skills/`（user scope，与第 2 步的祖先 `.agents` 链对应，但属于 user 范围）
-5. **显式路径** `additionalSkillPaths` 中的路径（追加到最后）
+| 字段 | 作用 | 缺省时 |
+|---|---|---|
+| `name` | 命令与显示名，`/skill:<name>` 用它 | 取父目录名 |
+| `description` | 决定模型何时加载它，写清"做什么 + 何时用" | 缺失则该 skill 不加载 |
+| `disable-model-invocation` | `true` 时不进入系统提示词，只保留 `/skill:name` | `false` |
 
-> 💡 全局目录 `~/.pi/agent/skills/` 可被环境变量 `PI_CODING_AGENT_DIR` 覆盖（该 env 名由 `APP_NAME` 派生，默认 `pi`）。`.pi` 目录名默认可被 `package.json` 的 `piConfig.configDir` 覆盖。
+发现规则（`dist/core/skills.js`）：目录里有 `SKILL.md` 就把它当 skill 根，不再向下递归；否则根目录的直接 `.md` 子文件被当作独立 skill，并继续递归子目录找 `SKILL.md`。因此嵌套在某个 skill 目录里的 `SKILL.md` 不会单独出现（测试 `a directory with SKILL.md is a skill root; nested SKILL.md files below it are ignored`、`a plain .md file in a skills directory is a standalone skill when the directory has no SKILL.md`）。
 
-每个目录的发现规则：
-- 目录下含 `SKILL.md` → 作为 Skill 根，**不再递归**
-- 否则扫描直接 `.md` 子文件
-- 进入子目录递归查找 `SKILL.md`
-- `node_modules` / `.`开头的隐藏目录 / `.gitignore` 匹配项 → 跳过
+默认发现位置，以及加载它们的前置条件：
 
-## 涉及 SDK
+| 位置 | 条件 | 来源 |
+|---|---|---|
+| `<agentDir>/skills/`（默认 `~/.pi/agent/skills`） | 总是 | `dist/core/package-manager.js` |
+| `~/.agents/skills/` | 总是 | 同上 |
+| `<cwd>/.pi/skills/` | 项目被信任 | 同上 |
+| `<cwd>` 到 git 仓库根（无仓库则到文件系统根）各层的 `.agents/skills/` | 项目被信任 | 同上 |
+| 设置项 `skills` 里的路径 | `noSkills` 为 false | `docs/settings.md#resources` |
+| `additionalSkillPaths` | 总是（含 `noSkills: true`） | `dist/core/resource-loader.d.ts` |
+| `skillsOverride` 返回的数组 | 总是 | 同上 |
+| 扩展 `resources_discover` 返回的 `skillPaths` | `bindExtensions()` 时 | `dist/core/extensions/types.d.ts` |
 
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `DefaultResourceLoader` 的 `skillsOverride` | 过滤/替换/追加 Skill 列表 | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `additionalSkillPaths` 选项 | 不改写列表，只加路径 | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `noSkills: true` | 跳过默认目录扫描（CLI 注入路径与 `additionalSkillPaths` 仍生效，见变体 B） | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `Skill` / `createSyntheticSourceInfo` | 创建虚拟 Skill 对象（不落地文件） | [sdk_doc/09-skills.md](../sdk_doc/09-skills.md) |
-| `loadSkills()` | 不走 ResourceLoader，独立加载查询 | [sdk_doc/09-skills.md](../sdk_doc/09-skills.md) |
-| `loader.getSkills()` | 查询已加载的 Skill 列表 + diagnostics | [sdk_doc/09-skills.md](../sdk_doc/09-skills.md) |
+同名 skill 先发现者胜，后一个只产生 `collision` 诊断（源码行为）。
 
-## 核心数据模型
+## 最小做法：服务端只给自己信任的 skill
 
-### Skill 接口
-
-> ⚠️ **跨包类型差异**：下方是 `@earendil-works/pi-coding-agent` 的 `Skill` 接口（本文档示例 import 的就是这个包）。若改用 `@earendil-works/pi-agent` 的 `Skill`（`agent/src/harness/types.ts`），字段集**完全不同**：没有 `sourceInfo`、没有 `baseDir`，`disableModelInvocation` 是可选 `?`，且多了一个 `content: string` 字段。两个包的 `Skill` 不能混用，照抄时务必确认 import 来源。
+不要依赖用户机器上的 `~/.pi` 和 `~/.agents`，也不要让仓库里的 skill 自动进来。只设 `noSkills` 不够：`DefaultResourceLoader` 的其余 `no*` 默认是 `false`，`settingsManager` 的默认实现还信任 cwd，所以 `<cwd>/.pi/extensions/`、`<agentDir>/extensions/` 与 `AGENTS.md` 仍会被发现，未传 `agentDir` 的 `createAgentSession` 还会读默认 agent 目录并在那里创建 `auth.json`（测试 `C01's noSkills-only loader still executes a project .pi/extensions file and createAgentSession falls back to the default agent dir`）。服务端骨架要同时关掉五类自动发现，并显式给出隔离参数：
 
 ```ts
-interface Skill {
-  name: string;                    // 引用名 + /skill:name 显式调用
-  description: string;             // 功能说明，会进系统提示词索引
-  filePath: string;                // SKILL.md 路径，模型 read tool 按此读取正文
-  baseDir: string;                 // 基础目录，相对路径以此为根
-  sourceInfo: SourceInfo;          // 来源元信息
-  disableModelInvocation: boolean; // true = 不进索引 XML，只能 /skill:name 调用（frontmatter 中为 `disable-model-invocation: true`）
-}
-```
-
-**字段约束**：
-- `name`：必须仅含 `[a-z0-9-]`，最长 64 字符；不能以 `-` 开头/结尾；不能含连续 `--`。**frontmatter 缺少 `name` 时，回退到 SKILL.md 所在目录名**。违规会触发 `ResourceDiagnostic` warning，Skill 仍加载但行为不可预期。**跨包注意**：以上是 `@earendil-works/pi-coding-agent` 的校验规则；若改用 `@earendil-works/pi-agent` 的 `loadSkills`，name **还必须与父目录名完全一致**，否则会额外报 `name "..." does not match parent directory "..."` warning
-- `description`：最长 1024 字符；为空或纯空白 → Skill **不会被加载**（返回 null）
-- `filePath`：**强烈建议命名为 `SKILL.md`**——自动发现只识别这个文件名；虚拟 Skill 也建议沿用，便于和其他工具链兼容
-- `disableModelInvocation`：**必填字段**，TS 严格模式省略会编译失败
-
-### createSyntheticSourceInfo 签名
-
-```ts
-function createSyntheticSourceInfo(
-  path: string,
-  options: {
-    source: string;                                // 来源标识，如 "sdk" / "local" / 自定义字符串
-    scope?: "user" | "project" | "temporary";      // 默认 "temporary"
-    origin?: "package" | "top-level";              // 默认 "top-level"
-    baseDir?: string;
-  }
-): SourceInfo
-```
-
-**注意**：第二参数是 `options` 对象，**不是字符串、不是文件内容**。返回的 `SourceInfo` 会原样存进 `Skill.sourceInfo`，但 `formatSkillsForPrompt` 注入索引时只读 `name`/`description`/`filePath`，**不读 `sourceInfo`**——所以 `sourceInfo` 主要用于 diagnostics 和 source 追溯（debug "这个 Skill 从哪来"），不影响模型可见内容。
-
-## 实现思路
-
-1. 创建 `DefaultResourceLoader`，传入 `skillsOverride` 回调
-2. 在回调中对现有 Skill 列表做过滤/替换/追加操作
-3. 创建自定义 `Skill` 对象（必填字段：`name` / `description` / `filePath` / `baseDir` / `sourceInfo` / `disableModelInvocation`）
-4. `await loader.reload()` 后调用 `loader.getSkills()` 查看结果——**注意返回值是 `{ skills, diagnostics }` 对象，不是数组**
-
-## 核心代码
-
-```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxProvider } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
   createSyntheticSourceInfo,
   DefaultResourceLoader,
-  getAgentDir,
+  ModelRuntime,
   SessionManager,
+  SettingsManager,
   type Skill,
 } from "@earendil-works/pi-coding-agent";
 
-const cwd = process.cwd();
-const agentDir = getAgentDir();
-
-// 1. 创建虚拟 Skill（不落地文件）
-//    filePath 建议命名为 SKILL.md；sourceInfo 第二参数是 options 对象
-const customSkill: Skill = {
-  name: "my-deploy-skill",
-  description: "Deploy the project to production: build → test → ship",
-  filePath: "/virtual/skills/my-deploy-skill/SKILL.md",
-  baseDir: "/virtual/skills/my-deploy-skill",
-  sourceInfo: createSyntheticSourceInfo(
-    "/virtual/skills/my-deploy-skill/SKILL.md",
-    { source: "sdk", scope: "temporary" }
-  ),
-  disableModelInvocation: false,  // false = 进索引让模型自动调用；true = 仅 /skill:name 显式
+const agentDir = mkdtempSync(join(tmpdir(), "pi-skill-server-"));
+const settingsManager = SettingsManager.inMemory({ cacheWarming: "off" }, { projectTrusted: false });
+const inlineSkill: Skill = {
+  name: "refund-policy",
+  description: "Answer refund questions with Acme's policy. Use for any refund or billing dispute.",
+  filePath: "/virtual/refund-policy/SKILL.md",
+  baseDir: "/virtual/refund-policy",
+  sourceInfo: createSyntheticSourceInfo("/virtual/refund-policy/SKILL.md", { source: "sdk" }),
+  disableModelInvocation: false,
 };
 
-// 2. 用 skillsOverride 过滤 + 追加
-//    回调签名：(base: { skills, diagnostics }) => { skills, diagnostics }
 const loader = new DefaultResourceLoader({
-  cwd,
+  cwd: agentDir,
   agentDir,
-  skillsOverride: (base) => {
-    const filtered = base.skills.filter(s =>
-      s.name.includes("search") || s.name.includes("browser")
-    );
-    return { skills: [...filtered, customSkill], diagnostics: base.diagnostics };
-  },
-});
-await loader.reload();
-
-// 3. 查看已加载 Skill
-//    getSkills() 返回 { skills, diagnostics }，不是 Skill[]
-const { skills, diagnostics } = loader.getSkills();
-console.log("Loaded skills:", skills.map(s => s.name));
-if (diagnostics.length > 0) {
-  console.log("Diagnostics:", diagnostics);
-}
-
-const { session } = await createAgentSession({
-  resourceLoader: loader,
-  sessionManager: SessionManager.inMemory(),
-});
-```
-
-## 变体
-
-### 变体 A：不改写列表，只加路径
-
-适合「我就想多加载一个目录的 SKILL.md，别的不动」的场景。无需 `skillsOverride`：
-
-```ts
-const loader = new DefaultResourceLoader({
-  cwd,
-  agentDir,
-  additionalSkillPaths: ["/abs/path/to/extra-skills-dir"],
-});
-await loader.reload();
-```
-
-`additionalSkillPaths` 是路径数组，可以是文件也可以是目录；目录会被递归扫描发现 `SKILL.md`。不存在的路径会写入 `diagnostics` 而不是 throw。**注意 severity 差异**：DefaultResourceLoader 对 additionalSkillPaths 中的**本地路径**（`isLocalPath(p)` 为真）不存在时推 `{ type: "error" }`（远程/npm 源不走此分支）；独立 `loadSkills()` 中对 skillPaths 任意不存在路径推 `{ type: "warning" }`。
-
-### 变体 B：关闭 Skill 自动发现
-
-`noSkills: true` 跳过默认目录扫描（user scope + project scope），但 `additionalSkillPaths` 和 CLI 注入的 Skill 路径**仍会生效**。要完全清零，需 `noSkills: true` 且不传 `additionalSkillPaths`：
-
-```ts
-const loader = new DefaultResourceLoader({
-  cwd,
-  agentDir,
+  settingsManager,
+  noExtensions: true,
   noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
+  extensionFactories: [],
+  skillsOverride: (current) => ({
+    skills: [...current.skills, inlineSkill],
+    diagnostics: current.diagnostics,
+  }),
 });
-```
+await loader.reload();
 
-### 变体 C：不走 ResourceLoader，独立加载查询
+const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
+// faux 只用于让示例离线可运行；换成你自己的 provider 与模型。
+const faux = fauxProvider();
+modelRuntime.registerNativeProvider(faux.provider);
 
-适合「先看看有哪些 Skill 再决定怎么集成」的探测场景：
-
-```ts
-import { loadSkills, formatSkillsForPrompt } from "@earendil-works/pi-coding-agent";
-
-const result = loadSkills({
-  cwd,
+const { session } = await createAgentSession({
+  cwd: agentDir,
   agentDir,
-  skillPaths: ["/extra/skills"],
-  includeDefaults: true,
-});
-console.log(`Found ${result.skills.length} skills`);
-console.log(`Diagnostics: ${result.diagnostics.length}`);
-
-// 看 prompt 注入预览
-console.log(formatSkillsForPrompt(result.skills));
-```
-
-## 关键陷阱
-
-### 陷阱 1：Skill 正文不自动注入，必须配 read 工具
-
-**这是最常踩的坑**。`formatSkillsForPrompt()` 只把 Skill 的**索引**（name + description + location）以 XML 形式注入系统提示词，正文 SKILL.md 从不自动注入。索引开头有四行指令文本（含一个空行），其中两条关键指令是：
-
-> Use the read tool to load a skill's file when the task matches its description.
->
-> When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.
-
-第二条指令解释了为什么 `baseDir` / `filePath` 字段重要——模型被告知把 SKILL.md 里的相对路径解析到 skill 所在目录。随后才是 `<available_skills>` XML 块。
-
-模型看到相关 description 后应主动用 read tool 读 `<location>` 指向的 SKILL.md 全文。**但如果 `createAgentSession({ tools: [...] })` 的工具白名单不含 `read`**（例如只配了业务工具 `["execute_sql"]`），模型永远拿不到正文，Skill 形同虚设。
-
-```ts
-// ❌ 错误：Skill 加载了但模型读不到正文
-const { session } = await createAgentSession({
+  modelRuntime,
+  model: faux.getModel(),
   resourceLoader: loader,
-  tools: ["execute_sql"],          // 少了 read
+  sessionManager: SessionManager.inMemory(agentDir),
+  settingsManager,
 });
-
-// ✅ 正确
-const { session } = await createAgentSession({
-  resourceLoader: loader,
-  tools: ["execute_sql", "read"],  // read 让模型按需加载 Skill 正文
-});
+console.log(loader.getSkills().skills.map((skill) => skill.name));
+session.dispose();
 ```
 
-**验证方法**：打印 `formatSkillsForPrompt(loader.getSkills().skills)` 看实际注入——应该只看到索引 XML，看不到正文。
+这里 `noSkills: true` 只关自动发现，`skillsOverride` 注入的 `inlineSkill` 仍在。五个 `no*` 必须一起设：任何一个留在 `false`，对应的 `agentDir` / `cwd` 发现都会继续工作。
 
-> 内置 read tool 不支持路径白名单（详见 [sdk_doc/06-tools.md](../sdk_doc/06-tools.md) 的「内置工具的安全边界」节）。项目含 `.env`、源码等敏感文件时，建议用 `createReadToolDefinition()` 包装一层路径校验。
-
-### 陷阱 2：`skillsOverride` 在默认加载后才执行
-
-`skillsOverride` 拦截的是 `loadSkills()` 的最终输出——默认目录扫描、`additionalSkillPaths` 都先跑完，再传给回调。回调里返回的 `{ skills, diagnostics }` 就是最终结果，没有后续合并。
-
-这意味着：**回调里不返回某 Skill，它就真的没了**——即便它在默认目录里存在。如果只想追加、不想过滤，记得把 `base.skills` 完整传出去：
+要让扩展在绑定阶段补充目录（例如从数据库读出该租户的 skill 目录），用 `resources_discover`。它在 `session_start` 之后被派发，返回的路径会立即进入 loader 并重建提示词：
 
 ```ts
-skillsOverride: (base) => ({
-  skills: [...base.skills, customSkill],   // 保留默认 + 追加
-  diagnostics: base.diagnostics,
-})
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+
+declare const tenantSkillDir: string;
+
+const discoverTenantSkills: ExtensionFactory = (pi) => {
+  pi.on("resources_discover", () => ({ skillPaths: [tenantSkillDir] }));
+};
 ```
 
-**同名 Skill 冲突**：两个 Skill 同名时，先加载的胜出，后加载的被静默丢弃并写入 `{ type: "collision" }` diagnostic。默认 Skill 先于 additionalSkillPaths 加载，所以自定义同名 Skill **不会覆盖**默认 Skill——需在 skillsOverride 中显式过滤。
+## Skill 如何到达模型
 
-### 陷阱 3：项目级资源受「信任门槛」控制
+`buildSystemPromptSections()` 只在模型**声明了** `read` 或 `bash` 工具时才写入 `skills` 节；两个都没有时整节省略。若有工具但被设为"对模型不可见"（`hiddenTools`），提示词仍保留但不再点名工具。节内容形如：
 
-`<cwd>/.pi/skills/` 下的 Skill 受 `projectTrusted` 控制。不信任时 **DefaultResourceLoader** 会跳过 project scope 的扫描（packageManager 在 `projectTrusted=false` 时不收集 `.pi/skills/` 路径）。注意：独立调用的 `loadSkills({ includeDefaults: true })` **不检查信任门槛**，始终扫描 project 目录。编程式 API 中 `SettingsManager` 默认 `projectTrusted=true`，可通过 `SettingsManager.setProjectTrusted(true)` 显式设置。（交互式 CLI 模式另有信任询问 UI，详见 [B04-project-trust.md](B04-project-trust.md)。）
-
-详见 [B04-project-trust.md](B04-project-trust.md) 与 [sdk_doc/13-settings-manager.md](../sdk_doc/13-settings-manager.md)。
-
-### 陷阱 4：`createSyntheticSourceInfo` 第二参数是对象不是字符串
-
-签名是 `(path, options: { source, scope?, origin?, baseDir? })`。**`source` 字段必填**，`scope` / `origin` / `baseDir` 可选但有默认值。传错类型会导致 TS 编译失败或运行时行为异常。
-
-```ts
-// ❌ 错误：第二参数不是字符串
-createSyntheticSourceInfo("/virtual/SKILL.md", "# My Skill content...")
-
-// ❌ 错误：source 是必填字段
-createSyntheticSourceInfo("/virtual/SKILL.md", { scope: "user" })
-
-// ✅ 正确
-createSyntheticSourceInfo("/virtual/SKILL.md", { source: "sdk", scope: "temporary" })
+```text
+<skills>
+<available_skills>
+  <skill>
+    <name>refund-policy</name>
+    <description>Answer refund questions with Acme's policy…</description>
+    <location>/virtual/refund-policy/SKILL.md</location>
+  </skill>
+</available_skills>
 ```
 
-### 陷阱 5：`getSkills()` 返回对象不是数组
+`disableModelInvocation` 的 skill 不出现在这里；但 `session.prompt("/skill:refund-policy 退款多久到账")` 会读取文件并把正文展开为：
 
-```ts
-// ❌ 错误：getSkills() 返回 { skills, diagnostics }，直接 .map 会报错
-const skills = loader.getSkills();
-skills.map(s => s.name);  // TypeError: skills.map is not a function
+```text
+<skill name="refund-policy" location="…/SKILL.md">
+References are relative to …/refund-policy.
 
-// ✅ 正确
-const { skills, diagnostics } = loader.getSkills();
-skills.map(s => s.name);  // OK
+（SKILL.md 去掉 frontmatter 后的正文）
+</skill>
+
+退款多久到账
 ```
 
-### 陷阱 6：`customPrompt` 不是最终 prompt（A03 横向）
+这意味着 skill 的 `description` 是路由器，正文里则应写"相对路径怎么解析、先读哪个文件、跑哪些脚本"。`docs/skills.md` 有 Agent Skills 规范的字段全集和写作建议。
 
-Skill 不是孤立系统——它是 `buildSystemPrompt()` 组装链的一环。即便 Skill 正确加载，如果同时传了 `systemPrompt` / `appendSystemPrompt` / `systemPromptOverride` / Agents.md 文件，最终系统提示词是这些的合成。如果你发现 Skill 注入「没生效」，先用 `session.getResourceLoader().getSkills()` 确认加载成功，再检查是否有其他 prompt 源覆盖了模型注意力。详见 [A03-system-prompt.md](A03-system-prompt.md)。
+## 关键规则
 
-## 集成踩坑：Skill 名称校验
+- **`tools` 白名单里既没有 `read` 也没有 `bash` 时，skill 不会进入提示词**。原因：提示词构建器以是否声明了这两个读取工具之一为前提，决定是否生成 skills 节（测试 `skills reach the prompt only when a read or bash reader is declared`、`a whitelist that keeps only bash, or only read, still lists skills`）。只给业务工具时，要么保留 `read`，要么在宿主侧自己做检索并注入。读取工具被隐藏但仍激活时（例如经 codemode 暴露），skills 节保留、只是不再点名工具（据 `dist/core/system-prompt.js`，未实测）。
+- **服务端五个 `no*` 全开，再用 `additionalSkillPaths` / `skillsOverride` 给受控内容**。原因：`<cwd>/.pi/skills` 与 `.agents/skills` 来自仓库或用户目录，内容可以指示模型执行脚本、改文件，属于不可信输入（`docs/skills.md` 也如此警告）；只关 `noSkills` 不挡扩展与 `AGENTS.md`。
+- **项目 skill 的信任门槛来自项目信任状态，不是 `noSkills`**。`noSkills: false` 时，`<cwd>/.pi/skills` 只有在 `projectTrusted` 为真（显式设置或 `resolveProjectTrust` 通过）时才被收集。信任细节见 [B04](B04-project-trust.md)。
+- **自建或替换过的 loader 必须 `await loader.reload()`**。skill 列表、诊断和提示词节都在这之后才有值；`createAgentSession` 不会替你 reload 传入的 loader。
+- **`disable-model-invocation` 是"不广告"而不是"不可用"**。模型不会主动选它，但外部仍可用 `/skill:name` 调用；如果连这也想禁，就别把 skill 放进 loader。
+- **同名 skill 先加载者胜**。合并多个租户目录时要在 `skillsOverride` 里自己决定冲突策略，否则结果取决于路径顺序。
 
-`name` 字段看似自由文本，实际有严格规则（完整规则见上方「核心数据模型 / 字段约束」）：
+## 踩坑
 
-- 只允许 `[a-z0-9-]`，**大写字母、下划线、点号都非法**
-- 最长 64 字符
-- 不能以 `-` 开头或结尾
-- 不能含连续 `--`
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 系统提示词里完全没有 `<available_skills>` | 工具白名单里既没有 `read` 也没有 `bash` | 保留 `read`，或改由宿主注入 skill 内容 |
+| `loader.getSkills()` 返回空 | 自建 loader 没 `reload()`；或 `noSkills: true` 且没给显式路径 | 先 `reload()`；服务端加 `additionalSkillPaths` / `skillsOverride` |
+| 仓库里的 skill 在服务端被模型读到 | `noSkills` 为 false 且项目被信任 | 五个 `no*` 全开，只给应用自己的目录 |
+| 项目 skill 在 CI 里加载、本机不加载 | 项目信任状态不同（`defaultProjectTrust` / `projectTrusted`） | 显式 `SettingsManager.inMemory({}, { projectTrusted: false })` |
+| `/skill:name` 被原样发给模型 | 命令名拼错、skill 没有 `description`（不会被加载）、或调用传了 `{ expandPromptTemplates: false }` | 用 `loader.getSkills().skills` 核对名字；需要展开就别关模板 |
+| 新增或修改了 skill 列表后不生效 | 提示词里的 `name/description` 与 `/skill:name` 的命中都来自加载时的列表 | 重新 `loader.reload()`；仅改正文时 `/skill:name` 会在展开时读到新内容 |
+| 两个租户同名 skill 互相覆盖 | 同名先发现者胜，冲突只是一条诊断 | 在 `skillsOverride` 里做命名隔离或显式选择 |
 
-违规不会 throw，但会写入 `diagnostics`（type: `"warning"`），Skill 仍会加载——**模型行为不可预期**，因为 `/skill:<name>` 命令解析也依赖此规则。
+## 相关
 
-```ts
-// ❌ 错误示例
-{ name: "MySkill", ... }        // 含大写
-{ name: "my_skill", ... }       // 含下划线
-{ name: "my.skill", ... }       // 含点号
-{ name: "-my-skill", ... }      // 以 - 开头
-{ name: "my--skill", ... }      // 含连续 --
-
-// ✅ 正确
-{ name: "my-skill", ... }
-{ name: "deploy-v2", ... }
-```
-
-## 横向联动
-
-- Skill 系统详解（结构、来源、注入机制、`loadSkills` 独立 API） → [sdk_doc/09-skills.md](../sdk_doc/09-skills.md)
-- ResourceLoader 完整选项（`additionalSkillPaths` / `noSkills` / 其他 override） → [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md)
-- 同时加载 Prompt 模板 → [场景 C02](C02-prompt-templates.md)
-- 同时加载 Context Files（AGENTS.md / CLAUDE.md） → [场景 C03](C03-context-files.md)
-- 系统提示词的合成链 → [场景 A03](A03-system-prompt.md)
-- 项目信任门槛（`.pi/` 资源生效前提） → [场景 B04](B04-project-trust.md)
-- 让 Skill 正文按需注入的策略 → [场景 G01](G01-context-injection.md)
+- 提示词模板与 skill 命令的优先级：[C02](C02-prompt-templates.md)
+- 上下文文件（AGENTS.md）的发现与覆盖：[C03](C03-context-files.md)
+- 扩展怎么注册 `resources_discover`、加载期与绑定期的区别：[E02](E02-extension-basics.md)
+- 工具白名单对提示词节的影响：[A04](A04-tool-whitelist.md)
+- loader 的全部选项与 getter：[sdk_doc/08](../sdk_doc/08-resource-loader.md)

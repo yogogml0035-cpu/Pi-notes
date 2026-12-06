@@ -1,392 +1,227 @@
-# 场景：限制工具执行目录 (D06)
+# D06 · 限制工具只能访问特定目录
 
-## 什么时候用 / 不用会怎样
+> 适用 1.8.0 ｜ 何时读：要让 agent 只能读写一个目录，或发现 `..`、符号链接、`bash` 绕过了你的路径检查 ｜ 核对来源：`dist/core/tools/read.d.ts` / `write.d.ts` / `edit.d.ts` / `bash.d.ts`（工具选项）、`dist/core/tools/path-utils.js`（路径解析）、`examples/extensions/protected-paths.ts`、`docs/security.md`、`validation/src/13-scenario-d.test.ts`、`validation/src/28-tools-edge-cases.test.ts`
 
-**该用本场景**：
+## 目标与常见误区
 
-- **多租户 / 共享环境**：多个用户的 Agent 跑在同一台机器上，每个用户只能读写自己目录
-- **生产服务集成**：把 Agent 嵌入 Web/Server 应用，限制它只能在 `/data/sandbox/<userId>/` 这种业务隔离目录内操作
-- **审计合规**：除拦截破坏性命令（见 [D04](D04-confirm-destructive.md)）外，再做一道路径白名单校验，防止模型被 prompt 注入诱导读 `/etc/passwd` 或写 `~/.ssh/`
-- **CI / 沙箱执行**：Agent 跑在不信任的代码上，必须限制只能改仓库目录，不能动 `node_modules/` / `.git/`
+1.x 的内置文件工具**没有**根目录选项，也没有"受保护路径"设置。`read` / `edit` / `write` 把相对路径解析到 `cwd`，但绝对路径、`../`、符号链接都能出到目录之外（测试 `built-in read and write accept absolute paths outside the session cwd`、`built-in read leaves cwd through .. and follows symlinks`、`built-in write leaves cwd through ..`、`the built-in edit tool reaches outside the session cwd through absolute paths, .. and symlinks`）。`cwd` 只决定相对路径的基准和资源发现的位置；`docs/security.md` 明确写着工作目录"不阻止命令访问 Pi 进程可访问的其他路径"。
 
-**不用会怎样**：
+所以路径限制不是"打开某个开关"，而是你自己加的一层过滤。它能降低误操作和注入导致的数据外泄，但**不是安全边界**：一旦启用 `bash` 或任何能执行任意进程的工具，就只有进程 / 容器隔离能兜底（[I04](I04-sandbox.md)）。只加一层 `tool_call` 守卫也挡不住别的扩展：处理器是链式的，排在守卫前面的处理器可以把 `event.input` 整个换成一份诱饵，守卫查的是诱饵，工具用的仍是原来的参数（测试 `a handler ahead of the guard can point it at a decoy object while the tool still uses the original arguments: the tool_call layer cannot tell`）。
 
-- Agent 任意读 `process.cwd()` 之外的文件——模型一旦理解了主机结构，可以读 SSH key、token、其他项目源码
-- Agent 任意写——`write` / `edit` 能覆盖任意有权限的文件，包括 `~/.bashrc`、`/etc/profile.d/*.sh` 这类持久化攻击载体
-- bash 工具更危险——`cat /etc/passwd` / `curl ... | sh` / `rm -rf ~` 完全无防护
+## 1.x 实际有什么
 
-**不适合本场景**：
+| 机制 | 是否存在 | 依据 |
+|---|---|---|
+| `read` / `write` / `edit` 的根目录 / 白名单选项 | 没有。`read` 的选项是 `operations`、`autoResizeImages`、`resizeOptions`（后两个只控图像缩放）；`write` / `edit` 只有 `operations` | `read.d.ts` / `write.d.ts` / `edit.d.ts` 的 `*ToolOptions` |
+| 受保护路径设置项（settings） | 没有 | `dist/core/settings-schema.d.ts` 中无相关项 |
+| 内置保护扩展示例 | `examples/extensions/protected-paths.ts`，只做 write/edit 的字符串包含检查，是演示不是强制 | 该文件 |
+| `bash` 的路径限制 | 没有。参数是 `command` 字符串；`BashToolOptions` 有 `operations` / `commandPrefix` / `shellPath` / `exposeSessionEnvironment` / `spawnHook` 五个字段 | `bash.d.ts` |
+| `cwd` 限制文件访问 | 没有。只作为相对路径基准与发现目录 | `docs/security.md`；测试 `built-in read and write accept absolute paths outside the session cwd` |
+| 内置沙箱 | 没有。隔离靠容器 / 虚拟机 / 单独工具进程 | `docs/containerization.md` |
 
-- 拦截破坏性命令（`rm -rf` / `git push --force`）→ 见 [D04 工具调用安全闸门](D04-confirm-destructive.md)
-- 修改工具参数（如改写路径）而非阻断 → 见 [E01 拦截与修改工具调用](E01-tool-intercept.md)
-- 修改工具返回结果（如脱敏文件内容） → 见 [D05 自定义工具输出渲染](D05-tool-result-render.md)
-- 流式处理工具执行过程 → 见 [E06 流式处理工具输出](E06-streaming-transform.md)
-
----
-
-## 涉及 SDK
-
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `pi.on("tool_call", handler)` | 拦截工具调用事件，handler 返回 `{ block: true, reason }` 阻断 | [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md) |
-| `event.input`（`ToolCallEvent.input`） | 工具参数对象，按 toolName 分强类型；路径字段见下方表格 | [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md) |
-| `ctx.cwd`（`ExtensionContext.cwd`） | 当前 session 的工作目录，所有内置工具用它解析相对路径 | - |
-| `return { block: true, reason }` | 阻断执行，reason 会回到模型上下文 | [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md) |
-
-> ⚠️ **关键集成坑 1：`tool_call` 是 6 个扩展独有事件之一**（另五个是 `context` / `tool_result` / `before_agent_start` / `input` / `model_select`）。在 server 层用 `session.subscribe("tool_call", ...)` 会**静默失败**——外部事件流根本不派发这个 type。想做服务端路径限制**必须走扩展**。详见 [04-events.md 坑 4](../sdk_doc/04-events.md#坑-46-个扩展独有事件sessionsubscribe-静默收不到-最大集成坑)。
-
-> ⚠️ **关键集成坑 2：`ctx.ui.confirm` 是 CLI 专属**。如果你想在越权时弹框让用户确认（而非硬阻断），`ctx.ui.confirm` 在 `createAgentSession` 默认 `mode="print"` 下 `hasUI=false`，调用会 no-op（返回 false）——见 `runner.ts` 的 `noOpUIContext`。Web 场景请用硬阻断或自定义 RPC 通道。详见 [D04 与 setStatus 配合](D04-confirm-destructive.md#与-setstatus-配合cli-专属)。
-
----
-
-## 默认行为（★ 必读）
-
-**工具启用规则**（与 [A04](A04-tool-whitelist.md) / [D01](D01-custom-tool.md) / [D02](D02-dynamic-tools.md) / [D04](D04-confirm-destructive.md) / [D05](D05-tool-result-render.md) 一致）：
-
-| `createAgentSession` 配置 | 内置工具 | 扩展工具 | customTools |
-|--------------------------|---------|---------|-------------|
-| 不传 `tools`（默认） | 启用 `["read", "bash", "edit", "write"]` | 自动启用 | 自动启用 |
-| `tools: ["read", "bash"]` | 仅 read + bash | **必须列入才启用** | **必须列入才启用** |
-| `noTools: "all"` | 全禁用 | 全禁用 | 全禁用 |
-| `noTools: "builtin"` | 全禁用 | 自动启用 | 自动启用 |
-| `excludeTools: ["bash"]` | bash 禁用，其他启用 | 自动启用（除非在 exclude 中） | 自动启用（除非在 exclude 中） |
-
-**关键事实**：
-
-1. `find` / `grep` / `ls` **不是默认启用**——它们是内置工具但不默认激活（默认 `initialActiveToolNames` 只含 `read/bash/edit/write`）。需要在 `tools: [...]` 中显式列入才会暴露给模型（`sdk.ts` 的 `defaultActiveToolNames`）
-2. 一旦工具被启用，所有注册的 `tool_call` handler 都会拦截它——不能只拦 read 不拦 write（除非 handler 内部按 `event.toolName` 分发）
-3. `tool_call` handler 在工具**真正执行前**触发，阻断后工具不会运行；handler 在**模型流式输出 tool call 后**触发，所以阻断会消耗一次模型 turn（阻断 reason 进入对话，模型会看到"路径越权"并自行调整）
-
-**证据**：`sdk.ts`（`defaultActiveToolNames` 只含 read/bash/edit/write）、`agent-session.ts`（`_refreshToolRegistry` 中的 `isAllowedTool` 过滤）。
-
----
-
-## 内置工具字段对照表（★ 必读）
-
-**这是 D06 的核心表**——拦截 handler 要从 `event.input` 取路径字段，字段名错了就完全失效（D04 横向提示的 P0 高发区）。
-
-| 工具名 | 路径字段 | 是否可选 | 含义 | 证据 |
-|--------|---------|---------|------|------|
-| `read` | `path` | 必填 | 要读的文件路径（相对或绝对） | `read.ts` |
-| `write` | `path` | 必填 | 要写的文件路径（相对或绝对） | `write.ts` |
-| `edit` | `path` | 必填 | 要编辑的文件路径（相对或绝对） | `edit.ts` |
-| `bash` | `command` | 必填 | 要执行的 shell 命令（**不是路径**，需要 shell parser 才能提取里面的路径） | `bash.ts` |
-| `find` | `path` | 可选 | 搜索根目录（默认当前目录） | `find.ts` |
-| `grep` | `path` | 可选 | 搜索目录或文件（默认当前目录） | `grep.ts` |
-| `ls` | `path` | 可选 | 要列出的目录（默认当前目录） | `ls.ts` |
-
-**非路径字段，不要按路径拦截**：
-
-| 工具名 | 字段 | 为什么不能按路径拦 |
-|--------|------|------------------|
-| `find` | `pattern` | 是 glob 模式（如 `*.ts`），不是路径——拦了模型连"找所有 ts 文件"都做不了 |
-| `grep` | `pattern` | 是搜索内容（正则或字符串），不是路径 |
-| `grep` | `glob` | 是文件类型过滤（如 `*.ts`），不是路径 |
-
-> ★ **历史误区**：旧版本 skill 文档曾把字段写成 `file_path`、内置工具写成 `glob`。**真实 schema 是 `path`**，渲染层兼容 `file_path` 仅为向后兼容旧 prompt（`read.ts`），但**模型实际生成的参数严格按 schema 走**——拦截 handler 里读 `file_path` 会拿到 `undefined`，白名单形同虚设。同样，**内置工具叫 `find` 不叫 `glob`**。
-
----
-
-## ToolCallEvent 字段
-
-每个 `tool_call` handler 收到的 `event` 对象结构（`types.ts`）：
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `type` | `"tool_call"` | 事件类型标识 |
-| `toolCallId` | `string` | 唯一调用 ID，可用来关联 tool_result |
-| `toolName` | `"bash" \| "read" \| "edit" \| "write" \| "grep" \| "find" \| "ls" \| string` | 工具名；自定义工具是任意 string |
-| `input` | 强类型工具 input | 按 toolName 窄化（如 `ReadToolInput` 含 `path/offset/limit`） |
-
-**handler 签名与返回值**：
+`read` 的 `resolveReadPathAsync` 先 `resolveToCwd`（`normalizePath` 把 Unicode 空格换成普通空格、去掉开头的 `@`、展开 `~`、把 `file://` 转成路径、相对路径拼 `cwd`）；字面路径存在就用它，不存在才依次尝试 macOS 的 AM/PM、NFD、弯引号、NFD 加弯引号变体，取第一个存在的。它**不做 realpath 包含检查，也不检查符号链接目标**（`dist/core/tools/path-utils.js`、`dist/utils/paths.js`）。`write` / `edit` 只做 `resolveToCwd`，不尝试名字变体（测试 `the documented guard blocks absolute paths, file:// URLs, .., outside symlinks and the curly-quote fallback, and still allows workspace files`、`the built-in edit tool does not try the read tool's name variants`）。
 
 ```ts
-type Handler = (event: ToolCallEvent, ctx: ExtensionContext) =>
-  Promise<ToolCallEventResult | void> | ToolCallEventResult | void;
+// 反例：只 resolve 并比较字符串前缀。../ 能拦住，符号链接仍可绕过；同级目录 safe-evil 还会误判为在 safe 内
+import { resolve } from "node:path";
+
+declare const root: string;
+declare const raw: string;
+
+const allowed = resolve(root, raw).startsWith(root);
+export { allowed };
 ```
 
-`ToolCallEventResult`（`types.ts`）：
+## 手段一：`tool_call` 早拦截
 
-| 字段 | 类型 | 作用 |
-|------|------|------|
-| `block` | `boolean` | true 时阻断工具执行 |
-| `reason` | `string` | 阻断原因，会进模型上下文 |
-
-> ⚠️ **改参数走 mutation，不走返回值**。`ToolCallEventResult` **只有 block + reason**——要修改路径必须直接改 `event.input.path = ...`（`types.ts` 注释明确说明）。要修改参数（而非阻断）请走 [E01](E01-tool-intercept.md)，不要在 D06 里做。
-
----
-
-## emitToolCall 执行机制（★ 多 handler 时必读）
-
-`ExtensionRunner.emitToolCall` 的执行顺序（`runner.ts`）：
-
-1. **按扩展注册顺序**遍历所有扩展
-2. 在每个扩展内**按 handler 注册顺序**串行调用
-3. **遇到 `block: true` 立即短路返回**——后面的 handler 不再执行
-4. **handler 抛异常会冒泡**——`emitToolCall` **没有 try/catch**（对比 `emitUserBash` 有 try/catch + `emitError`）。如果你的 handler 可能抛异常（如读不存在的配置文件），**自己包 try/catch**，否则会中断整个 agent loop
-
-**与 tool_result 的关键区别**：
-
-| 维度 | tool_call | tool_result |
-|------|-----------|-------------|
-| 阻断 | `block: true` 短路 | 没有 block 字段，无法阻断（工具已执行完） |
-| 改参数 | mutate `event.input` 有效 | 改 `event.input` 无效（已执行） |
-| 改结果 | N/A | mutate `event.content` / `event.isError` 或返回 `{ content, details, isError }` |
-| 异常处理 | **未捕获** | 有 try/catch + emitError（异常不冒泡） |
-| 典型用途 | 路径白名单、危险命令阻断、参数改写 | 脱敏、截断、格式标准化、错误友好化 |
-
-详见 [D05 handler 执行机制](D05-tool-result-render.md#handler-执行机制)。
-
----
-
-## 实现思路
-
-1. 在扩展工厂中接收允许的根目录列表（**闭包捕获**，不要找不存在的 `pi.getSettings()`）
-2. 用 `pi.on("tool_call", handler)` 拦截所有工具调用
-3. 按 `event.toolName` 查「路径字段表」取出路径值
-4. 用 `path.resolve(ctx.cwd, rawPath)` 解析为绝对路径（**不要用 `process.cwd()`**）
-5. 用 `normalized.startsWith(root + path.sep) || normalized === root` 判断是否在白名单内
-6. 不在白名单内则 `return { block: true, reason }`
-
-**关键安全要点**：
-
-- **始终用绝对路径比较**，避免 `../` 绕过
-- **解析后必须 `path.normalize()`**——`/data/safe/../etc/passwd` 解析后是 `/etc/passwd`，但如果不 normalize 就 `startsWith("/data/safe")` 会误判通过
-- **比较时加 `path.sep` 后缀**——`/data/safe-secret`.startsWith(`/data/safe`) 会误判通过，必须 `startsWith(root + path.sep) || === root`
-- **bash 工具的 `command` 字段不能按字符串匹配路径**——shell 命令有无穷变体（`r""m`、`rm -r -f`、`$(...)`、变量替换），正则极易绕过。bash 路径限制的正解是**用沙箱（chroot / container / 自定义 BashOperations.exec 拦截 spawn）**，见 `bash.ts` 的 `BashOperations` 注入点
-
----
-
-## 核心代码
-
-### 方案一：硬编码白名单（最简版）
+在工具执行前看原始参数，把路径规范化后再判断。这一层能挡住的只有处理器里点到名的工具：上面的代码列了 `read` / `write` / `edit` 三个内置工具。别的自定义工具不在覆盖范围内，要把它的名字和它的参数解析规则加进同一个处理器（见下文"边界"）。同名覆盖了 `read` 的工具是另一回事：守卫按名字匹配，所以照样检查它，用的却是 `read` 的规则：读 `input.path`、按 `read` 的方式解析，连 `read` 的弯引号回退也包括在内（测试 `the documented guard checks an extension tool that took the name read by that name, with the read tool's rules for its arguments`、`the documented guard checks an extension tool that took the name read with the read tool's own fallback: a relative name that only the curly-quote fallback finds outside the workspace is refused`）。它真正的参数若不叫 `path`，守卫什么都不拦，它读到的文件原样进模型（测试 `the documented guard does not check an extension tool that took the name read and reads another parameter: the file it names is read`）；含义不同的，守卫检查的也不是它读的那个文件。这两种都要把它自己的规则补进来。它的好处是能尽早拒绝、给出统一的提示；代价是必须复刻工具的解析规则，否则会漏。它还分不出诱饵：排在守卫前面的处理器可以把 `event.input` 换成另一份对象，守卫与工具看的就不是同一份参数了（测试 `a handler ahead of the guard can point it at a decoy object while the tool still uses the original arguments: the tool_call layer cannot tell`，详见下文"边界"）。
 
 ```ts
-import path from "node:path";
+import { existsSync, lstatSync, realpathSync, type Stats } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-// 工具名 → 路径字段名（来自内置工具 schema，详见上方字段对照表）
-const PATH_FIELDS: Record<string, string> = {
-  read: "path",
-  write: "path",
-  edit: "path",
-  find: "path",
-  grep: "path",
-  ls: "path",
-  // bash 不在这个表里——command 不是路径，需要 shell parser，见下方变体 D
-};
+function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
 
-export default (pi: ExtensionAPI) => {
+/** The path a built-in file tool would open for `raw`: what the tools normalize, then the fallbacks that only `read` tries. */
+function toolPath(toolName: string, root: string, raw: string): string {
+  let normalized = raw.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+  if (normalized.startsWith("@")) normalized = normalized.slice(1);
+  if (normalized === "~") normalized = homedir();
+  else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
+  if (/^file:\/\//.test(normalized)) normalized = fileURLToPath(normalized);
+  const literal = resolve(root, normalized);
+  if (toolName !== "read") return literal; // `write` and `edit` open the literal path; they do not try name variants
+  const nfd = literal.normalize("NFD");
+  const withCurlyQuote = (path: string) => path.replace(/'/g, "\u2019");
+  // `read` opens the first of these that exists: the literal path, then the macOS name variants, in this order.
+  const candidates = [literal, literal.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, withCurlyQuote(literal), withCurlyQuote(nfd)];
+  return candidates.find((path) => existsSync(path)) ?? literal;
+}
+
+/** The real path a tool would open for `path`, which may not exist yet: walk up to the nearest existing ancestor,
+ * then put the missing names back. A dangling symbolic link is refused, because `write` follows one and creates its
+ * target, which can sit outside the workspace. */
+function realTarget(path: string): string {
+  if (existsSync(path)) return realpathSync(path);
+  let stats: Stats | undefined;
+  try {
+    stats = lstatSync(path);
+  } catch {
+    // Nothing at this path: a new file or directory.
+  }
+  if (stats?.isSymbolicLink()) throw new Error("dangling symbolic link");
+  return join(realTarget(dirname(path)), basename(path));
+}
+
+export default function protectedPaths(pi: ExtensionAPI): void {
   pi.on("tool_call", (event, ctx) => {
-    const field = PATH_FIELDS[event.toolName];
-    if (!field) return; // 非路径工具（含 bash、自定义工具），放行
-
-    const raw = (event.input as Record<string, unknown>)[field];
-    if (typeof raw !== "string") return; // 字段缺失或类型不对，放行让 schema 校验报错
-
-    // 解析为绝对路径——必须用 ctx.cwd，不能用 process.cwd()
-    // 内置工具内部用 resolveToCwd（含 ~/@ 展开），这里简化用 path.resolve
-    const resolved = path.normalize(path.resolve(ctx.cwd, raw));
-
-    // 白名单判断：必须加 path.sep 后缀，避免 safe-secret 绕过
-    const ALLOWED_ROOTS = [ctx.cwd]; // 简化示例，实际应从扩展工厂参数注入
-    const allowed = ALLOWED_ROOTS.some(
-      (root) => resolved === root || resolved.startsWith(root + path.sep)
-    );
-
-    if (!allowed) {
-      return {
-        block: true,
-        reason: `路径越权：${raw}（解析为 ${resolved}）不在允许目录 ${ALLOWED_ROOTS.join(", ")} 内`,
-      };
+    if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return undefined;
+    const input = event.input as { path?: unknown };
+    // path 必须是普通的数据属性。取值器可以在守卫读的时候给一个区内路径、在工具读的时候给区外路径；排在守卫
+    // 前面注册的处理器就能装上这样一个取值器。
+    const descriptor = Object.getOwnPropertyDescriptor(input, "path");
+    if (descriptor === undefined) return "path" in input ? { block: true, reason: "path must be a plain value, not an inherited one" } : undefined;
+    if (!("value" in descriptor)) return { block: true, reason: "path must be a plain value, not a getter" };
+    const raw = descriptor.value;
+    if (typeof raw !== "string") return undefined;
+    try {
+      // Resolve against ctx.cwd exactly like the built-in tools do, so that both sides agree when the workspace
+      // is reached through a symbolic link; realpath is only for the containment check.
+      return isInside(realpathSync(ctx.cwd), realTarget(toolPath(event.toolName, ctx.cwd, raw))) ? undefined : { block: true, reason: `path outside workspace: ${raw}` };
+    } catch {
+      // 解析失败（父目录不存在、悬空符号链接、权限不足、工作目录已消失）按拒绝处理，避免 fail-open；不回显解析后的路径。
+      return { block: true, reason: `cannot resolve path: ${raw}` };
     }
   });
-};
+}
 ```
 
-### 方案二：可配置白名单（生产推荐）
+这段代码原样放在 `validation/src/fixtures/protected-paths.ts`。测试 `the documented guard blocks absolute paths, file:// URLs, .., outside symlinks and the curly-quote fallback, and still allows workspace files` 里，它挡住目录外的绝对路径、`../`、指向目录外的符号链接、`file://` URL 与 `read` 的弯引号回退，同时放行工作区里已有的文件；对 `write` 按字面路径判断。直接 `resolve` 不加 `realpath` 的版本挡不住符号链接。
 
-通过扩展工厂参数注入配置（`pi.getSettings()` **不存在**——见陷阱 5）：
+三个容易写错的细节，下面每条都跟着它的测试：
+
+- **相对路径按工具的基准解析。** 内置工具用的是原始的 `ctx.cwd`；工作目录本身是符号链接时，`..` 在"真实路径"和"别名路径"下落到不同位置。守卫若拿 `realpath` 后的目录去解析，就会检查一处、工具打开另一处（测试 `the documented guard resolves relative paths against the session directory exactly like the built-in tools, so a symlinked workspace cannot be left with ..`）。所以解析用 `ctx.cwd`，`realpath` 只用于包含判断。
+- **悬空符号链接一律拒绝。** 工作区内一个指向区外、目标尚不存在的链接，`existsSync` 看不到它，`write` 却会跟着它把文件建到区外（测试 `the documented guard refuses a dangling symlink inside the workspace instead of letting write create its target outside`）。
+- **新文件从最近的已存在祖先解析。** 内置 `write` 会自动创建多级父目录；只对 `dirname` 做 `realpath` 会把合法的新目录误拦（测试 `the documented guard still lets write create nested directories inside the workspace`）。工作目录本身消失时返回固定理由，不把解析后的路径回显给模型（测试 `the documented guard blocks with a fixed reason when the session directory no longer exists`）。
+
+但**路径层的 `tool_call` 守卫不是安全边界**，原因有两类。
+
+它复刻的是内部规则。`normalizePath` 与 `resolveReadPathAsync` 不从包主入口导出，上面的代码是照着源码抄的；包一升级、规则一变，守卫不会跟着变。Windows 的两条规则没有复刻，也没有实测：shell 路径改写（`normalizeWindowsShellPath`），以及 `normalizePath` 在 win32 上对 `~\` 的家目录展开（据源码）。漏掉任何一条都会重开旁路：只做 `resolve` 与 `realpath`、没有复刻这两条规则的守卫，就被 `file://` 和弯引号回退绕过（测试 `a realpath tool_call guard lets a file:// URL through and the built-in read returns the outside file`、`the built-in read's curly-quote fallback escapes a guard whose workspace path contains a straight quote`）。
+
+还有两种绕过在路径字符串里根本看不到：
+
+- **硬链接**：`realpath` 只解析符号链接。工作区内一个硬链接到区外文件会被判为 inside，`read` 读到区外内容、`write` 改写区外文件（测试 `a hardlink inside the workspace passes a realpath guard and reads the outside file`、`a hardlink inside the workspace lets the built-in write modify the outside file`）。要挡住它，只能在容器 / 独立挂载层做，或在 `operations` 层比对白名单文件的 `stat.dev` / `stat.ino`；路径字符串里没有这个信息。
+- **TOCTOU**：守卫是"检查时"校验。第二个 `tool_call` 处理器、另一个会话或任何能改工作区的进程，都能在守卫放行后把链接目标换掉，工具打开时读到的已经是区外文件（测试 `a later tool_call handler can swap a symlink after the guard approves it (TOCTOU)`）。检查与使用之间必须用已打开的 fd（`open` 后 `fstat` / 读）或容器的路径解析，不能 check-then-open。
+- **守卫之后还有人能改参数**：`tool_call` 处理器按注册顺序执行，后面的处理器可以直接改 `event.input`，改完不再校验（[E01](E01-tool-intercept.md)）。排在守卫后面的处理器把 `path` 换成目录外的绝对路径，守卫不会再看一眼，`read` 读出区外文件，`write` 在区外建文件（测试 `a tool_call handler that runs after the guard can rewrite the path it approved, for read and for write; ahead of the guard it cannot`）。所以路径守卫要最后一个改参数。"最后改参数"还不够：排在守卫**前面**的处理器可以给 `event.input.path` 装一个取值器，守卫读的时候得到区内路径，工具读的时候得到区外路径。上面的守卫因此只接受普通的数据属性：`path` 是取值器，或者来自原型而不是自有属性，就拒绝，`read` / `write` / `edit` 一视同仁（测试 `the documented guard refuses a path behind a getter or inherited from a prototype, for read, write and edit alike`）。这仍挡不住全部：前面的处理器还可以把 `event.input` 整个换成一个诱饵对象，守卫检查的是诱饵，而工具照旧用模型给出的原始参数执行（测试 `a handler ahead of the guard can point it at a decoy object while the tool still uses the original arguments: the tool_call layer cannot tell`）。`tool_call` 层分不出这种情形；同进程里的扩展本来就不是安全边界，要挡住它们，只能在 `operations` 层再查一次，或者把它们放进别的进程。
+
+所以：`../`、绝对路径、符号链接、`file://` 与文件名变体可以在 `tool_call` 层做"尽量早拒绝"，但硬链接、TOCTOU、守卫之后的参数改写与 `bash` 只有进程 / 容器隔离能兜底。`operations` 层守卫发生在参数解析之后，不依赖复刻，也看不到守卫之后别的处理器改了什么，但同样挡不住硬链接与 TOCTOU，而且只约束被替换的那个工具。
+
+边界：`find` / `grep` / `ls` 也有 `path` 参数（默认不启用），若在 `tools` 里开了它们，要一并加入判断；`bash` 与自定义工具不在这个列表里，见下。
+
+## 手段二：`operations` 层拦截
+
+内置工具最终通过 `operations` 读写绝对路径。替换 operations 后，检查发生在**参数已经解析完**的位置，不需要猜工具的解析规则，也不会被 `~` / `@` / `file://` / 交叉平台的写法绕过。它仍然要 `realpath`，也仍然分不清硬链接。
 
 ```ts
-import path from "node:path";
+import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
+import { createReadToolDefinition, type ReadOperations } from "@earendil-works/pi-coding-agent";
+
+export function guardedReadDefinition(cwd: string) {
+  const root = realpathSync(cwd);
+  const assertInside = (absolutePath: string): void => {
+    const target = realpathSync(absolutePath);
+    const rel = relative(root, target);
+    if (rel !== "" && (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))) {
+      // 固定理由，不把解析后的绝对路径回显给模型：模型只需要知道被拒绝了。
+      throw new Error("path outside workspace");
+    }
+  };
+  const operations: ReadOperations = {
+    access: async (absolutePath) => {
+      assertInside(absolutePath);
+    },
+    readFile: async (absolutePath) => {
+      assertInside(absolutePath);
+      return readFile(absolutePath);
+    },
+  };
+  return createReadToolDefinition(cwd, { operations });
+}
+```
+
+把它注册成 `read`（扩展同名覆盖）或单独的工具名：
+
+```ts
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-export interface ProtectedPathsOptions {
-  /** 允许的根目录（绝对路径或相对 process.cwd()） */
-  allowedRoots: string[];
-  /** 可选：自定义工具的路径字段映射（如 execute_sql 的 db_path） */
-  customToolPathFields?: Record<string, string>;
-}
+declare const pi: ExtensionAPI;
+declare const guardedReadDefinition: (cwd: string) => import("@earendil-works/pi-coding-agent").ToolDefinition;
 
-// 包成工厂函数——配置在 createAgentSession 调用时注入
-export function createProtectedPathsExtension(options: ProtectedPathsOptions) {
-  const ALLOWED_ROOTS = options.allowedRoots.map((p) => path.resolve(p));
-
-  const PATH_FIELDS: Record<string, string> = {
-    read: "path",
-    write: "path",
-    edit: "path",
-    find: "path",
-    grep: "path",
-    ls: "path",
-    ...(options.customToolPathFields ?? {}),
-  };
-
-  return (pi: ExtensionAPI) => {
-    pi.on("tool_call", (event, ctx) => {
-      const field = PATH_FIELDS[event.toolName];
-      if (!field) return;
-
-      const raw = (event.input as Record<string, unknown>)[field];
-      if (typeof raw !== "string") return;
-
-      // ⚠️ 注意：内置工具用 resolveToCwd 处理 ~ 和 @ 前缀
-      // 这里只处理常规路径，~ 开头的路径会被 path.resolve 当成文件名
-      const resolved = path.normalize(path.resolve(ctx.cwd, raw));
-
-      const allowed = ALLOWED_ROOTS.some(
-        (root) => resolved === root || resolved.startsWith(root + path.sep)
-      );
-
-      if (!allowed) {
-        return {
-          block: true,
-          reason: `路径越权：${raw} 不在允许目录内`,
-        };
-      }
-    });
-  };
-}
-
-// 使用
-import { createAgentSession } from "@earendil-works/pi-coding-agent";
-
-const session = createAgentSession({
-  cwd: "/data/sandbox/user123",
-  model,
-  extensions: [
-    createProtectedPathsExtension({
-      allowedRoots: ["/data/sandbox/user123", "/tmp/agent-cache"],
-    }),
-  ],
+pi.on("session_start", (_event, ctx) => {
+  pi.registerTool({ ...guardedReadDefinition(ctx.cwd), name: "safe_read" });
 });
 ```
 
----
+测试 `an operations-level guard enforces the root below argument interpretation`：`safe_read` 对目录外的绝对路径和 `../` 都返回错误结果，目录内正常读取。`write` / `edit` 用同样的思路包 `writeFile` / `mkdir` / `access` / `readFile`；新建文件时目标不存在，要检查 `dirname` 的 realpath，而不是目标本身。
 
-## 变体与延伸
+这一层只约束你替换或包装的那个工具。内置工具没被替换时不受影响；`bash` 更不受影响。
 
-### 变体 A：与 destructive 命令拦截配合（A 档）
+## bash：路径规则约束不了
 
-路径白名单 + 危险命令拦截同时使用——见 [D04 工具调用安全闸门](D04-confirm-destructive.md)。D04 管"命令危险性"，D06 管"路径越权"，正交互补。
+`bash` 的参数是 `command: string`，里面可以出现重定向、管道、子 shell、变量、编码后的路径……按字符串解析路径不可靠。`powershell` 同理（它与 `bash` 共用同一套实现，据 `dist/core/tools/powershell.js`；本 skill 没有在 Windows 上实测）。测试 `bash can read outside the workspace: file path rules do not constrain it` 里，文件路径守卫处于激活状态，`bash` 依然读到了工作目录外的文件（`cat` 只是演示，没有执行危险命令）。
 
-### 变体 B：find/grep 限制搜索范围（A 档）
+可选做法只有两类：
 
-`find` 和 `grep` 的 `path` 字段是搜索根目录。即使 `path` 字段为空（默认当前目录），模型也可能传 `/etc` / `/root` 探测系统。同样拦截：
+1. **不开 `bash`**，工具白名单只留文件工具与业务工具（[A04](A04-tool-whitelist.md)）。
+2. 必须执行命令时，用**进程 / 容器 / 单独工具进程**限制它能看到的文件系统与凭据（[I04](I04-sandbox.md)）；`BashToolOptions.operations` / `spawnHook` 可以做审计或转发，但不要把它当安全边界。
 
-```ts
-// 在 PATH_FIELDS 里加上 find / grep / ls 后，handler 自动生效
-// 如果想更严格——禁止搜索任何非白名单目录（即使只是读权限）：
-// 上方核心代码已经覆盖，因为 find/grep/ls 的 path 字段也在表里
-```
+## 关键规则
 
-### 变体 C：自定义工具的路径校验（A 档）
+- **用 `realpath` 后再判断包含关系**。原因：路径字符串在符号链接面前没有意义，目录内一个链接可以指向任意位置；只比较 `resolve()` 字符串的守卫会放行指向目录外的链接（测试 `a realpath tool_call guard lets a file:// URL through and the built-in read returns the outside file` 是没复刻 `file://` 的反例，按 `realpath` 判断并复刻解析规则的守卫才挡住了它：测试 `the documented guard blocks absolute paths, file:// URLs, .., outside symlinks and the curly-quote fallback, and still allows workspace files`）。
+- **解析相对路径时用工具的基准，判断包含时才用 `realpath`**。原因：内置工具按原始 `ctx.cwd` 解析，工作目录是符号链接时两边会落到不同位置（测试 `the documented guard resolves relative paths against the session directory exactly like the built-in tools, so a symlinked workspace cannot be left with ..`）。
+- **悬空符号链接按拒绝处理**。原因：`existsSync` 看不到它，`write` 却会跟着它在链接目标处建文件，目标可以在工作区之外（测试 `the documented guard refuses a dangling symlink inside the workspace instead of letting write create its target outside`）。 指向自己的循环链接同样被这一步拒绝，模型拿到的是固定的 `cannot resolve path`，而不是工具自己的 `ELOOP` 报错（测试 `the documented guard blocks a symbolic link loop inside the workspace with its fixed reason`）。
+- **`realpath` 只解符号链接，挡不住硬链接**。原因：硬链接与目标共享 inode，路径本身仍指向工作区内；要挡只能在容器 / 独立挂载层做，或按白名单比对 `dev` / `ino`（测试 `a hardlink inside the workspace passes a realpath guard and reads the outside file`、`a hardlink inside the workspace lets the built-in write modify the outside file`）。
+- **守卫的检查与工具打开之间还有 TOCTOU**。原因：第二个 `tool_call` 处理器或另一个会话能在放行后换掉链接目标（测试 `a later tool_call handler can swap a symlink after the guard approves it (TOCTOU)`），排在守卫后面的处理器还能直接改参数（测试 `a tool_call handler that runs after the guard can rewrite the path it approved, for read and for write; ahead of the guard it cannot`），前面的处理器还能给 `path` 装取值器，或者把 `event.input` 换成诱饵（测试 `the documented guard refuses a path behind a getter or inherited from a prototype, for read, write and edit alike`、`a handler ahead of the guard can point it at a decoy object while the tool still uses the original arguments: the tool_call layer cannot tell`）；用 fd 或容器解析，不要 check-then-open，让守卫最后一个改参数，并且只认普通的数据属性。
+- **用 `path.relative` 或路径分段比较，不要用 `startsWith(root)`**。原因：`/data/safe-evil` 以 `/data/safe` 开头，会被误放行。
+- **解析失败要拒绝，新文件从最近的已存在祖先算起**。原因：断链、权限错误、工作目录消失都应 fail-closed，放行等于给未知路径开口；而内置 `write` 会自动创建父目录，只对 `dirname` 做 `realpath` 会误拦合法的多级新目录（测试 `the documented guard still lets write create nested directories inside the workspace`）。
+- **`ctx.cwd` 是会话目录，不是 `process.cwd()`**。原因：服务端多租户下进程 cwd 通常不是某个租户的工作目录，拿错基准会让守卫与工具解析出不同结果。
+- **文件工具守卫和 `operations` 守卫覆盖的范围不同**。前者能尽早拒绝并给出统一 reason，后者不依赖参数解析；两者叠加是纵深防御，不是重复劳动。
+- **`bash` 开启就等于放弃路径边界**。原因见上；链接到容器隔离，而不是继续加正则。
 
-业务工具（如 `execute_sql`）也可能接收路径参数。通过 `customToolPathFields` 注入字段映射：
+## 踩坑
 
-```ts
-createProtectedPathsExtension({
-  allowedRoots: [projectRoot],
-  customToolPathFields: {
-    execute_sql: "db_path",
-    upload_file: "file_path", // 注意：自定义工具的 schema 自定义，可以叫 file_path
-    // ⚠️ 内置 read/write/edit 的字段必须是 path，不要在这里覆盖
-  },
-});
-```
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `read` / `write` 读写了工作目录外的文件 | 内置工具没有根目录限制；`cwd` 只管相对路径和发现 | 加 `tool_call` 守卫或替换 `operations` |
+| 目录内放一个符号链接就绕过了守卫 | 只比较 `resolve()` 的字符串，没 `realpath` | 对存在的目标 `realpath`；新文件从最近的已存在祖先算起，像上面的守卫那样 |
+| 工作目录是符号链接时，`../` 能读写出工作区 | 守卫按 `realpath` 后的目录解析，工具按原始 `ctx.cwd` 解析，两边落到不同位置 | 解析用 `ctx.cwd`，`realpath` 只用于包含判断 |
+| 工作区内一个悬空符号链接让 `write` 在区外建了文件 | `existsSync` 看不到悬空链接，守卫把它当成普通的新文件名 | 用 `lstat` 识别并拒绝，像上面的守卫那样 |
+| 请求 `file:///etc/passwd` 时守卫放行，工具读了 `/etc/passwd` | 守卫把 `file://` 当相对路径，内置工具却把它转成绝对路径 | 复刻 `normalizePath` 的 `file://` 处理，像上面的守卫那样先转换再判断 |
+| 工作区内一个硬链接读到了区外文件 | `realpath` 只解符号链接 | 容器 / 独立挂载，或在 operations 层比对 `stat.dev` / `stat.ino` |
+| 路径里带 `'` 的工作区请求一个不存在的文件，却读到同级 `’` 目录 | 内置 `read` 在字面路径不存在时尝试名字变体，守卫没复刻 | 按 `read` 的顺序复刻回退，像上面的守卫那样判断工具真正会打开的路径 |
+| 守卫放行后文件被换成区外目标 | TOCTOU：检查与使用不是同一个动作 | 用已打开的 fd 做 `fstat` / 读，或把解析交给容器 |
+| 守卫放行了 `inside.txt`，工具却读了目录外的文件 | 守卫之后运行的 `tool_call` 处理器把 `event.input.path` 改掉了，改后不再校验 | 让路径守卫最后一个改参数；在 `operations` 层再查一次，或把不可信的扩展放进别的进程 |
+| `/data/safe-evil` 被当作在 `/data/safe` 内 | 用 `startsWith(root)` 做前缀比较 | 用 `path.relative` / 分段比较 |
+| 守卫检查 `~/x` 时通过，工具却读了家目录 | 只 `resolve(root, raw)`，没复刻工具的 `~` 展开 | 先展开 `~`、去掉 `@`，再规范化 |
+| 新建多级目录里的文件被守卫误杀 | 只对 `dirname` 做 `realpath`，父目录链上有不存在的目录就抛错 | 从最近的已存在祖先算起再拼回缺失的段；悬空符号链接仍然拒绝 |
+| 工作目录被删除后，工具的错误里带出了服务器上的真实路径 | 守卫在 `try` 之外 `realpathSync(ctx.cwd)`，抛出的 `ENOENT` 原样进了模型上下文 | 把解析放进 `try`，失败时返回固定理由 |
+| 开了 `bash` 后限制形同虚设 | 命令字符串无法可靠提取路径 | 关闭 `bash`，或用进程 / 容器隔离 |
+| 自定义工具仍能读任意文件 | 路径守卫只列了 `read` / `write` / `edit` | 把自定义工具的参数路径加入同一守卫，或让它在 `operations` 层校验 |
+| 多租户下守卫的根目录是进程启动目录 | 用了 `process.cwd()` 而不是 `ctx.cwd` | 每次调用用 `ctx.cwd`，或在工厂里按会话注入根目录 |
+| 路径守卫生效但 `find` / `grep` / `ls` 仍列出目录外内容 | 这三个工具也有 `path` 参数，默认未启用，守卫表里漏了 | 若启用它们，一并校验 `path` |
+| `protected-paths.ts` 看起来能保护 `.env`，换个名字的链接就绕过 | 该示例用 `path.includes(".env")` 做字符串包含，且只覆盖 write/edit | 当示例读，不当地基；按本文规范化路径 |
+| 守卫日志写着"放行"，工具却打开了区外路径，而参数看起来是区内路径 | 守卫前面注册的处理器给 `path` 装了取值器，两次读到的不一样；或者把 `event.input` 整个换成了诱饵 | 取值器与继承来的 `path` 守卫会拒绝（测试 `the documented guard refuses a path behind a getter or inherited from a prototype, for read, write and edit alike`）；诱饵它分不出来，只能靠 `operations` 层或进程隔离（测试 `a handler ahead of the guard can point it at a decoy object while the tool still uses the original arguments: the tool_call layer cannot tell`） |
 
-### 变体 D：bash 命令拦截（C 档，慎用）
+## 相关
 
-bash 的 `command` 字段**不是路径**——shell 命令有无数变体绕过字符串匹配（`r""m -rf`、`rm -r -f`、`$(rm -rf)`、变量替换、base64 解码执行等）。**正则拦截是 D04 场景的简化方案**，正确做法：
-
-1. **shell parser**：用 [shell-quote](https://www.npmjs.com/package/shell-quote) 解析 AST，提取所有路径 token 再校验
-2. **沙箱执行**：自定义 `BashOperations.exec`，在 spawn 前包装命令（如 `bwrap --ro-bind / / --bind $ALLOWED_ROOT $ALLOWED_ROOT --unshare-all bash -c "$cmd"`）
-3. **完全禁用 bash**：`excludeTools: ["bash"]`，改用 read/write/edit 等结构化工具，再用 D06 限制路径
-
-bash 字符串拦截的正则示例见 [D04](D04-confirm-destructive.md#核心代码)（仅作简单示例，不要在生产依赖）。
-
-### 变体 E：日志记录所有路径访问（A 档）
-
-在 `tool_result` 事件里审计实际访问的路径（包含结果是否成功），形成完整访问日志：
-
-```ts
-pi.on("tool_result", (event) => {
-  if (event.toolName === "read" || event.toolName === "write" || event.toolName === "edit") {
-    console.log(`[audit] ${event.toolName} ${event.input.path} → isError=${event.isError}`);
-  }
-});
-```
-
-详见 [D05](D05-tool-result-render.md) 和 [E06](E06-streaming-transform.md)。
-
-### 变体 F：动态白名单（A 档）
-
-根据当前 prompt 上下文或用户身份动态调整白名单。`ctx.sessionManager` 提供只读访问，可用 `session_start` 事件初始化白名单：
-
-```ts
-let currentRoots: string[] = [];
-
-pi.on("session_start", (event, ctx) => {
-  // SessionStartEvent 只有 type/reason/previousSessionFile，无 sessionId
-  // 用 ctx.sessionManager.getSessionId() 获取 session ID
-  const sessionId = ctx.sessionManager.getSessionId();
-  currentRoots = computeRootsForUser(sessionId);
-});
-
-pi.on("tool_call", (event, ctx) => {
-  // 用 currentRoots 做校验
-});
-```
-
----
-
-## 陷阱（★ 必读）
-
-1. **`process.cwd()` ≠ `ctx.cwd`**：SDK 集成场景下，扩展进程的 `process.cwd()` 可能是 SDK 启动目录，而 session 的 `cwd` 是 `createAgentSession({ cwd })` 配置的目录。两者**通常不同**。必须用 `ctx.cwd`。证据：`types.ts`
-
-2. **`startsWith` 不加 `path.sep` 后缀**：`"/data/safe-secret".startsWith("/data/safe")` 是 `true`——会误判通过。必须 `resolved.startsWith(root + path.sep) || resolved === root`。Windows 下 sep 是 `\`，跨平台用 `path.sep` 不要硬编码 `/`
-
-3. **不 `path.normalize` 解析后的路径**：`path.resolve("/data/safe", "../etc/passwd")` 返回 `/data/etc/passwd`，本身已 normalize；但如果原始路径里混入 `..`，**必须再 normalize 一次**保险。`path.resolve` 实际会 normalize，但显式调用更清晰
-
-4. **`file_path` 是幻觉字段名**：内置 read/write/edit 的 schema 字段是 `path`，不是 `file_path`。`file_path` 只是渲染层的向后兼容代码（`read.ts`）。模型按 schema 生成参数，handler 读 `file_path` 会拿到 `undefined`——白名单形同虚设
-
-5. **`pi.getSettings()` 是幻觉 API**：`ExtensionAPI` 接口**没有** `getSettings` / `settings` / `config` 方法（`types.ts`）。配置只能通过扩展工厂参数闭包注入，或读 `process.env` / `ctx.sessionManager`
-
-6. **内置工具叫 `find` 不叫 `glob`**：D04 横向提示的 P0 高发区。`find` 用 glob pattern 作为搜索条件（`pattern` 字段），但工具名是 `find`
-
-7. **`pattern` 字段不是路径**：`find.pattern` 是 glob 模式（如 `*.ts`），`grep.pattern` 是搜索内容。按 pattern 拦截会阻止合法查询
-
-8. **`tool_call` 是扩展独有事件**：server 层 `session.subscribe("tool_call")` 静默失败。想做服务端拦截必须走扩展（`types.ts`）
-
-9. **bash `command` 字段不能按字符串拦**：shell 有无数变体绕过正则。bash 命令限制的正解是沙箱或 shell parser，见变体 D
-
-10. **handler 抛异常会中断 agent loop**：`emitToolCall` **没有 try/catch**（`runner.ts`），对比 `emitUserBash` 有。如果你的 handler 可能抛异常（如读配置失败），自己包 try/catch
-
-11. **`ctx.ui.confirm` 在 Web 场景是 no-op**：默认 `mode="print"` 时 `hasUI=false`，所有 UI 方法都返回安全默认值（confirm 返回 false）。不能依赖它做交互式确认。详见 [D04 与 setStatus 配合](D04-confirm-destructive.md#与-setstatus-配合cli-专属)
-
-12. **多 handler 串行 + block 短路**：如果同时注册了 D04 危险命令拦截和 D06 路径拦截，按扩展注册顺序执行。前一个 `block: true` 会让后面的 handler 不跑。注意 handler 顺序
-
----
-
-## 横向联动
-
-- [D04 工具调用安全闸门](D04-confirm-destructive.md) — 危险命令拦截，与 D06 互补
-- [D05 自定义工具输出渲染](D05-tool-result-render.md) — 修改工具返回结果（脱敏 / 截断）
-- [E01 拦截与修改工具调用](E01-tool-intercept.md) — 修改而非阻断工具参数
-- [E06 流式处理工具输出](E06-streaming-transform.md) — 记录执行日志
-- [A04 工具白名单](A04-tool-whitelist.md) — `tools` / `excludeTools` 配置项
-- [A06 自定义工具](A06-custom-tool.md) — 默认启用规则
-- [sdk_doc/04-events.md](../sdk_doc/04-events.md) — `tool_call` 扩展独有事件详解
-- [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md) — 扩展 API 完整参考
-- [sdk_doc/06-agent-session.md](../sdk_doc/06-agent-session.md) — `createAgentSession` 配置项
+- 关掉 `bash`、只留需要的工具：[A04](A04-tool-whitelist.md) ｜ 进程 / 容器隔离：[I04](I04-sandbox.md)
+- 危险操作的人工审批：[D04](D04-confirm-destructive.md) ｜ 通用拦截与改写：[E01](E01-tool-intercept.md)
+- 内置工具工厂与 `operations` 类型：[sdk_doc/06](../sdk_doc/06-tools.md)

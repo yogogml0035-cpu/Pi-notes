@@ -1,273 +1,207 @@
-# ExtensionAPI (pi 对象)
+# 07 · ExtensionAPI 速查
 
-## 这是什么
+> 适用 1.8.0 ｜ 何时读：写扩展时要查 `pi.*` 有没有某个方法、`pi.on` 每个事件的载荷与返回值、`ctx` 上能拿到什么 ｜ 核对来源：`dist/core/extensions/types.d.ts`、`dist/core/extensions/runner.d.ts`、`dist/core/extensions/loader.d.ts`、`docs/extensions.md`、`src/core/extensions/runner.ts`、`validation/src/22-sdk-ext-loader.test.ts`、`validation/src/07-extensions.test.ts`、`validation/src/03-hooks.test.ts`
 
-`ExtensionAPI` 是扩展的**核心操作接口**。每个扩展函数接收一个 `pi` 参数，通过它订阅事件、注册工具、发送消息、控制 UI 等。
+## 目标与常见误区
 
-**什么时候写扩展**：当你需要拦截/修改工具调用、注入系统提示词、接自定义 Provider、变换用户输入、或订阅生命周期做埋点/后处理时，写一个扩展文件并 `export default (pi) => {...}`。普通"响应事件做记录"的需求也能用外部 `session.subscribe()`（见 04-events.md），但只有扩展能拦截/修改事件流、注册工具与命令。
+`ExtensionAPI`（扩展工厂拿到的 `pi`）是 pi 的扩展面：它可以注册工具、命令、provider、MCP 服务器与虚拟模型，往会话里追加条目，订阅 41 个事件，并在事件处理器里拿到三类上下文。它和订阅通道的区别是：扩展处理器会被逐个 `await`，可以改写和拦截（见 [04](04-events.md)）。
 
-```ts
-// 扩展文件 (extensions/my-ext.ts) 或 extensionFactory
-export default (pi: ExtensionAPI) => {
-  pi.on("agent_start", (event, ctx) => { /* ... */ });
-  pi.registerTool({ name: "my_tool", /* ... */ });
-};
-```
+三个最容易带错的假设：
 
-## 完整接口
+- **`pi` 在会话替换后还能用**。宿主通过 `bindExtensions({ commandContextActions })` 接入运行时后，`ctx.newSession()` / `ctx.fork()` / `ctx.switchSession()` 会让旧 `pi` 与旧 `ctx` 全部失效（测试 `a captured pi and ctx throw stale after ctx.newSession()`、`a captured pi and ctx throw stale after ctx.fork()`、`a captured pi and ctx throw stale after ctx.switchSession()`）；`session.reload()` 不需要那种接入，同样让它们失效（测试 `a captured pi and ctx throw stale after session.reload()`）。之后再访问会抛含 `stale` 的错误，见 [E02](../scenarios/E02-extension-basics.md)。从未接入 `commandContextActions` 时这些 ctx 方法是返回 `{ cancelled: false }` 的空操作（测试 `ctx.newSession() is a no-op when the host binds no commandContextActions`）。
+- **终端 UI 方法在无界面时可用**。SDK 默认无界面：未注入 `uiContext` 时 `ctx.ui.confirm()` 恒为 `false`，`ctx.ui.select()` / `ctx.ui.input()` 返回 `undefined`，`ctx.hasUI` 为 `false`，`ctx.mode` 是 `"print"`（测试 `without a bound UI, ctx.ui.confirm() resolves false and ctx.hasUI is false`；测试 `headless UI resolves select and input to undefined and reports mode print`）。
+- **`pi.on` 的处理器返回值都无所谓**。`tool_call`、`tool_result`、`message_end`、`before_agent_start`、`context` 等事件会使用处理器的返回值；返回错形状会静默失效。
 
-### 事件订阅
+## `ExtensionAPI` 成员
 
-```ts
-pi.on(eventName, handler): void
-```
+| 分组 | 成员 | 签名摘要 |
+|---|---|---|
+| 事件 | `on` | 41 个重载，见下表；返回 `() => void` 反订阅 |
+| 注册 | `registerTool` | `(tool: ToolDefinition<TParams, TDetails, TState>) => void`；工具立刻对模型可见 |
+| 注册 | `registerCommand` | `(name, { description?, getArgumentCompletions?, handler }) => void`；重名带 `:1` 后缀 |
+| 注册 | `registerProvider` | `(provider: Provider)` 或 `(name, config: ProviderConfig)` |
+| 注册 | `unregisterProvider` | `(name) => void`，移除模型并还原被覆盖的内置模型 |
+| 注册 | `registerMcpServer` / `unregisterMcpServer` / `getMcpServers` | `(name, config) => void`；`getMcpServers()` 返回扩展**注册**的服务器（`RegisteredMcpServer[]`，含 `name` / `config` / `extensionPath`），不含连接状态 |
+| 注册 | `registerVirtualModel` / `unregisterVirtualModel` | `(model) => void`；`(provider, id) => void` |
+| 注册 | `registerFlag` / `getFlag` | `(name, { type: "boolean" \| "string", default?, description? })`；`getFlag(name)` |
+| 注册 | `registerShortcut` | `(shortcut, { description?, handler }) => void`，终端界面专属 |
+| 注册 | `registerMessageRenderer` | `(customType, renderer) => void`；渲染 `CustomMessageEntry`，终端界面专属 |
+| 注册 | `registerEntryRenderer` | `(customType, renderer) => void`；渲染 `CustomEntry`，终端界面专属 |
+| 注册 | `registerToolRenderer` | `(resolver) => void`，终端界面专属 |
+| 注册 | `registerMarkdownTransformer` | `(transformer, options?) => void`；默认作用在 user / assistant / thinking，终端界面专属 |
+| 消息 | `sendMessage` | `(message, { triggerTurn?, deliverAs?: "steer" \| "followUp" \| "nextTurn" }) => void` |
+| 消息 | `sendUserMessage` | `(content, { deliverAs?, expandPromptTemplates? }) => void`；空闲时总会发起一轮 |
+| 消息 | `appendEntry` | `(customType, data?) => void`；只写会话，不进模型上下文 |
+| 消息 | `appendUsage` | `(record) => void`；记录本会话不携带的用量（子 agent 等） |
+| 会话 | `setSessionName` / `getSessionName` | `(name) => void`；`() => string \| undefined` |
+| 会话 | `setLabel` | `(entryId, label) => void`；书签与分支导航用 |
+| 会话 | `exec` | `(command, args, options?) => Promise<ExecResult>`；受管理的子进程执行 |
+| 查询 | `getCommands` | `() => SlashCommandInfo[]`；`/` 命令与模板、skill 命令的清单 |
+| 查询 | `getActiveTools` / `getAllTools` / `setActiveTools` | `() => string[]`；`() => ToolInfo[]`；`(names) => void` |
+| 查询 | `getSettings` | `() => Settings`；合并后的显式设置，不填默认值 |
+| 查询 | `getThinkingLevel` / `setThinkingLevel` | `() => ThinkingLevel`；`(level) => void`，按模型能力截断 |
+| 查询 | `setModel` | `(model: Model<any>) => Promise<boolean>`；无凭据返回 `false` |
+| 事件 | `events` | `EventBus`；扩展间通信总线 |
 
-支持的所有事件名（详见 [04-events.md](04-events.md)）：
+## `pi.on` 事件与载荷
 
-> **派发层提示**：标 ⭐ 的事件是**扩展独有**，只经 `pi.on`（扩展层 `_extensionRunner.emit`）派发，**外部 `session.subscribe()` 收不到**（不在 `AgentSessionEvent` union 中）。下表所有 `session_*` 事件（`session_start` / `session_before_*` / `session_compact` / `session_shutdown` / `session_tree`）也都是扩展独有，**除 `session_info_changed` 外** subscribe 层均收不到。`agent_settled` 的"两层"指扩展层 `pi.on` + session subscribe 层（详见 04-events.md）。
+41 个事件：12 个共享事件 + 29 个扩展专属事件。另有 11 个事件只走 `session.subscribe`，`pi.on` 没有它们的重载。分组与时序见 [04](04-events.md)，这里只列载荷与返回值。
 
-| 事件名 | Handler 签名 | 典型用途 |
-|--------|-------------|---------|
-| `project_trust` | `(event: ProjectTrustEvent, ctx: ProjectTrustContext) => ProjectTrustEventResult` — **特殊签名**（不是通用 ExtensionHandler） | 决定是否信任项目（安全确认） |
-| `resources_discover` | `(event, ctx) => ResourcesDiscoverResult` | 动态提供资源路径 |
-| `session_start` | `(event: SessionStartEvent, ctx) => void` | 会话初始化（startup/reload/new/resume/fork，payload reason 字段标明触发原因） |
-| `session_before_switch` | `(event, ctx) => SessionBeforeSwitchResult` | 切换会话前确认/保存状态 |
-| `session_before_fork` | `(event, ctx) => SessionBeforeForkResult` | 分叉前定制行为 |
-| `session_before_compact` | `(event, ctx) => SessionBeforeCompactResult` | 自定义压缩策略 |
-| `session_compact` | `(event, ctx) => void` | 压缩完成后的后续处理 |
-| `session_shutdown` | `(event, ctx) => void` | 清理资源、保存状态 |
-| `session_before_tree` | `(event, ctx) => SessionBeforeTreeResult` | 定制树导航行为 |
-| `session_tree` | `(event, ctx) => void` | 追踪导航操作 |
-| `context` | `(event, ctx) => { messages? }` — 修改发给 LLM 的消息 | ⭐ 修改消息列表（扩展独有，subscribe 收不到） |
-| `before_provider_request` | `(event, ctx) => unknown` — 替换请求体 | 修改/记录发往 Provider 的原始请求（⭐ 扩展独有，subscribe 收不到） |
-| `before_provider_headers` | `(event, ctx) => void` — **in-place mutate** `event.headers`（返回值被忽略；`ProviderHeaders` 类型为 `Record<string, string \| null>`，设为 `null` 即删除该 header） | 注入鉴权 / tracing / session header（与 `before_provider_request` 语义不同）（⭐ 扩展独有，subscribe 收不到） |
-| `after_provider_response` | `(event, ctx) => void` | 记录 Provider 响应状态（⭐ 扩展独有，subscribe 收不到） |
-| `before_agent_start` | `(event, ctx) => BeforeAgentStartEventResult`（即 `{ systemPrompt?, message? }`） | ⭐ 修改系统提示词（扩展独有，subscribe 收不到） |
-| `agent_start` | `(event, ctx) => void` | 记录 Agent 开始时间、显示状态 |
-| `agent_end` | `(event, ctx) => void` | 记录结果、触发后处理（不可作唯一结束信号，见 04-events.md 坑 1） |
-| `agent_settled` | `(event, ctx) => void` — 无 payload | 所有 retry/compaction/queue 处理完才触发，两层都派发（可靠结束信号，见 04-events.md） |
-| `session_info_changed` | `(event, ctx) => void` | 会话名变更通知（pi.on 与 subscribe 都派发） |
-| `turn_start` | `(event, ctx) => void` | 注入上下文、预加载数据 |
-| `turn_end` | `(event, ctx) => void` | 记录/分析本轮、自动总结 |
-| `message_start` | `(event, ctx) => void` | 消息到来通知 |
-| `message_update` | `(event, ctx) => void` | 流式输出、实时渲染（逐 token） |
-| `message_end` | `(event, ctx) => { message? }` — 替换消息 | 修改最终消息、持久化落库 |
-| `tool_execution_start` | `(event, ctx) => void` | 显示工具执行状态 |
-| `tool_execution_update` | `(event, ctx) => void` | 流式渲染工具部分输出 |
-| `tool_execution_end` | `(event, ctx) => void` | 记录工具执行结果 |
-| `model_select` | `(event, ctx) => void` | 记录/通知模型切换（⭐ 扩展独有，subscribe 收不到） |
-| `thinking_level_select` | `(event, ctx) => void` | 记录思考等级变化（⭐ **扩展独有，subscribe 收不到**；subscribe 层对应事件是 `thinking_level_changed`，payload 仅 `level`，无 `previousLevel`） |
-| `tool_call` | `(event, ctx) => { block?, reason? }` — 可拦截 | ⭐ 拦截/阻止/修改工具调用（扩展独有，subscribe 收不到） |
-| `tool_result` | `(event, ctx) => { content?, details?, isError?, usage? }` — 可修改 | ⭐ 修改工具输出（扩展独有，subscribe 收不到） |
-| `user_bash` | `(event, ctx) => { operations?, result? }` | 自定义 bash 执行（⭐ 扩展独有，subscribe 收不到） |
-| `input` | `(event, ctx) => { action: "continue" } \| { action: "transform"; text: string; images?: ImageContent[] } \| { action: "handled" }` | 变换/拦截用户输入（⭐ 扩展独有，subscribe 收不到） |
+| 事件 | 载荷要点 | 返回值 |
+|---|---|---|
+| `project_trust` | `{ cwd }`，第二参数是 `ProjectTrustContext`。只在 CLI 启动流程里派发；SDK 的 `reload({ resolveProjectTrust })` 只调用回调、不派发它，见 [B04](../scenarios/B04-project-trust.md) | `{ trusted: "yes" \| "no" \| "undecided", remember? }` |
+| `resources_discover` | `{ cwd, reason: "startup" \| "reload" }` | `{ skillPaths?, promptPaths?, themePaths? }` |
+| `session_start` | `{ reason: "startup" \| "reload" \| "new" \| "resume" \| "fork", previousSessionFile? }` | — |
+| `session_info_changed` | `{ name: string \| undefined }` | — |
+| `session_before_switch` | `{ reason: "new" \| "resume", targetSessionFile? }` | `{ cancel? }` |
+| `session_before_fork` | `{ entryId, position: "before" \| "at" }` | `{ cancel?, skipConversationRestore? }` |
+| `session_before_compact` | `{ preparation, branchEntries, customInstructions?, reason, willRetry, signal }` | `{ cancel?, compaction? }` |
+| `session_compact` | `{ compactionEntry, fromExtension, reason, willRetry }` | — |
+| `session_compact_failed` | `{ reason, errorMessage?, aborted, willRetry, fromExtension }` | — |
+| `session_shutdown` | `{ reason: "quit" \| "reload" \| "new" \| "resume" \| "fork", targetSessionFile? }` | — |
+| `mcp_servers_change` | `{ servers: RegisteredMcpServer[] }` | — |
+| `session_before_tree` | `{ preparation, signal }` | `{ cancel?, summary?, customInstructions?, replaceInstructions?, label? }` |
+| `session_tree` | `{ newLeafId, oldLeafId, summaryEntry?, fromExtension? }` | — |
+| `context` | `{ messages: AgentMessage[] }`，不含系统消息 | `{ messages? }` |
+| `context_with_system` | `{ messages }`，完整 transcript（含系统消息） | `{ messages? }`，原样作为请求 |
+| `cache_warming_decision` | `{ warmCost, missCost, continuationProbability, action: "warm" \| "stop" }` | `{ action? }` |
+| `before_provider_request` | `{ payload: unknown }` | 替换后的 payload |
+| `before_provider_headers` | `{ headers }`，原地改 | 忽略 |
+| `after_provider_response` | `{ status, headers }` | — |
+| `provider_stream_event` | `{ provider, api, model, data }` | — |
+| `before_agent_start` | `{ messageType: "user" \| "custom", prompt?, images?, message?, systemPrompt, systemPromptOptions }` | `{ systemPrompt?, message? }` |
+| `agent_start` | `{}` | — |
+| `agent_end` | `{ messages }` | — |
+| `agent_before_settle` | `{ entries, continue, context, outcome }` | `{ entries?, continue? }` |
+| `agent_settled` | `{ aborted }` | — |
+| `ui_prompt_start` | `{ reason: "ui_prompt", kind, title? }` | — |
+| `ui_prompt_end` | `{ reason: "ui_prompt", kind, title? }` | — |
+| `turn_start` | `{ turnIndex, timestamp }` | — |
+| `turn_end` | `{ turnIndex, message, toolResults, messageEntryId, toolResultEntryIds, entries, continue, context, outcome }` | `{ entries?, continue? }` |
+| `message_start` | `{ message }` | — |
+| `message_update` | `{ message, assistantMessageEvent }` | — |
+| `message_end` | `{ message }` | `{ message? }`，同 role 替换 |
+| `tool_execution_start` | `{ toolCallId, toolName, args, parentToolCallId? }` | — |
+| `tool_execution_update` | `{ toolCallId, toolName, args, partialResult, parentToolCallId? }` | — |
+| `tool_execution_end` | `{ toolCallId, toolName, result, isError, durationMs?, parentToolCallId? }` | — |
+| `model_select` | `{ model, previousModel, source: "set" \| "cycle" \| "restore" }` | — |
+| `thinking_level_select` | `{ level, previousLevel }` | — |
+| `tool_call` | `{ toolCallId, toolName, input, parentToolCallId? }`，`input` 可原地改 | `{ block?, reason?, terminate? }` |
+| `tool_result` | `{ toolCallId, toolName, input, content, structuredContent?, details, isError, usage?, parentToolCallId? }` | `{ content?, details?, structuredContent?, isError?, usage? }` |
+| `user_bash` | `{ command, excludeFromContext, cwd }` | `{ operations }` 或 `{ result }` |
+| `input` | `{ text, images?, source: "interactive" \| "rpc" \| "extension", streamingBehavior? }` | `{ action: "continue" }` / `{ action: "transform", text, images? }` / `{ action: "handled" }` |
 
-Handler 函数签名：`(event: EventType, ctx: ExtensionContext) => Promise<ResultType | void> | ResultType | void`（支持 async/await）
+## 处理器拿到的 `ctx`
 
-### 工具注册
+`ExtensionContext`（所有事件处理器）：
 
-```ts
-pi.registerTool(tool: ToolDefinition): void
-```
+| 成员 | 类型 / 签名 | 说明 |
+|---|---|---|
+| `ui` | `ExtensionUIContext` | 用户交互；无界面时是空实现 |
+| `mode` | `"tui" \| "rpc" \| "json" \| "print"` | 当前运行模式 |
+| `hasUI` | `boolean` | 由是否注入了 `uiContext` 对象决定（测试注入的是一个没有任何方法的空对象），与 `mode` 无关：注入后即使 `mode: "print"` 也为 `true`；SDK 默认未注入时为 `false`（测试 `an injected uiContext makes ctx.hasUI true in print mode; without one it stays false`） |
+| `cwd` | `string` | 当前工作目录 |
+| `sessionManager` | `ReadonlySessionManager` | 只读会话状态（条目、分支、叶子、header） |
+| `modelRegistry` | `ModelRegistry` | 模型目录与凭据解析 |
+| `model` | `Model<any> \| undefined` | 当前模型 |
+| `scopedModels` | `readonly ScopedModel[]` | 本会话作用域的模型集合 |
+| `thinkingLevel` | `ThinkingLevel \| undefined` | 当前推理档位 |
+| `isIdle()` | `() => boolean` | 运行中（含工具执行）恒为 `false` |
+| `isProjectTrusted()` | `() => boolean` | 项目级信任是否生效 |
+| `signal` | `AbortSignal \| undefined` | 当前运行的取消信号 |
+| `abort()` | `() => void` | 中止当前操作 |
+| `hasPendingMessages()` | `() => boolean` | 是否有排队消息 |
+| `shutdown()` | `() => void` | 请求优雅退出 |
+| `getContextUsage()` | `() => ContextUsage \| undefined` | 上下文用量 |
+| `compact()` | `(options?) => void` | 触发压缩（不等待） |
+| `getSystemPrompt()` | `() => string` | 当前系统提示词 |
 
-运行时动态注册一个 LLM 可调用的工具。参见 [06-tools.md](06-tools.md) 的 ToolDefinition 详解。
+`ExtensionToolContext` 在之上加：`tools: readonly AgentTool[]`、`executeTool(name, args, options?): Promise<AgentToolCallOutcome>`（工具失败不抛异常，返回 `isError`）。
 
-### 命令/快捷键/CLI Flag
+`ExtensionCommandContext` 在之上加了七个方法。`getSystemPromptOptions()` 总是可用；其余六个由宿主在 `bindExtensions({ commandContextActions })` 里接入，从未接入过时都是空操作，不报错、不换会话、不重跑工厂（`dist/core/extensions/runner.js` 的 `bindCommandContext`；测试 `without commandContextActions the six session methods of the command context are no-ops`）：
 
-```ts
-pi.registerCommand(name: string, options: {
-  description?: string;
-  handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-  getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
-}): void
+| 方法 | 未接入时 | [F02](../scenarios/F02-session-runtime.md) 骨架里的接法 |
+|---|---|---|
+| `waitForIdle()` | 立即返回 `undefined` | `runtime.session.waitForIdle()` |
+| `newSession(options?)` | 返回 `{ cancelled: false }` | `runtime.newSession()` |
+| `fork(entryId, options?)` | 返回 `{ cancelled: false }` | `runtime.fork()` |
+| `navigateTree(targetId, options?)` | 返回 `{ cancelled: false }` | `runtime.session.navigateTree()` |
+| `switchSession(sessionPath, options?)` | 返回 `{ cancelled: false }` | `runtime.switchSession()` |
+| `reload()` | 返回 `undefined` | `runtime.session.reload()` |
 
-pi.registerShortcut(shortcut: KeyId, options: {
-  description?: string;
-  handler: (ctx: ExtensionContext) => Promise<void> | void;
-}): void
+CLI 的三种模式会自己接入；`createAgentSession` 和 `createAgentSessionRuntime` 都不会，要宿主自己传，首次绑定和之后每次替换会话都要传（测试 `wired to an AgentSessionRuntime, the six command-context methods work after the initial bind and after every replacement`）。再次 `bindExtensions()` 时不传这个字段不会清除上一次接入的动作，所以"不传就是空操作"只对从未接入过的会话成立（测试 `a later bindExtensions() without commandContextActions keeps the actions of an earlier bind`）。
 
-pi.registerFlag(name: string, options: {
-  description?: string;
-  type: "boolean" | "string";
-  default?: boolean | string;
-}): void
+`ReplacedSessionContext` 再加异步版的 `sendMessage(...)` / `sendUserMessage(...)`，供 `withSession` 回调使用。
 
-pi.getFlag(name: string): boolean | string | undefined
-```
+## `ExtensionUIContext` 成员
 
-### 消息渲染
+| 分组 | 成员 | 无界面时的取值 |
+|---|---|---|
+| 对话框 | `select` / `confirm` / `input` / `editor` / `custom` | `confirm` 恒 `false`；`select` / `input` / `editor` / `custom` 返回 `undefined` |
+| 通知与状态 | `notify` / `setStatus` / `setWorkingMessage` / `setWorkingVisible` / `setWorkingIndicator` / `setHiddenThinkingLabel` / `setTitle` | no-op |
+| 组件与编辑器 | `setWidget` / `setFooter` / `setHeader` / `pasteToEditor` / `setEditorText` / `getEditorText` / `addAutocompleteProvider` / `setEditorComponent` / `getEditorComponent` | no-op；`getEditorText()` 返回 `""`，`getEditorComponent()` 返回 `undefined` |
+| 主题与展开 | `theme` / `getAllThemes` / `getTheme` / `setTheme` / `getToolsExpanded` / `setToolsExpanded` | `theme` 是默认主题；`getAllThemes()` 为 `[]`，`getTheme()` 为 `undefined`，`setTheme()` 返回 `{ success: false, error: "UI not available" }`，`getToolsExpanded()` 为 `false` |
+| 终端输入 | `onTerminalInput` | 返回空的反订阅 |
 
-```ts
-pi.registerMessageRenderer<T>(customType: string, renderer: MessageRenderer<T>): void
-pi.registerMarkdownTransformer(transformer: MarkdownTransformer): void  // 用户/助手 Markdown 渲染前变换
-pi.registerEntryRenderer<T>(customType: string, renderer: EntryRenderer<T>): void  // 自定义 entry 渲染器（CustomEntry，不进 LLM 上下文）
-```
+## 扩展工厂的形态
 
-- `registerMessageRenderer` 为 `CustomMessageEntry` 注册渲染器
-- `registerMarkdownTransformer` 在用户/助手 Markdown 渲染到交互式 transcript 前做变换（如链接展开、代码块高亮预处理）
-- `registerEntryRenderer` 为 `CustomEntry`（不参与 LLM 上下文的会话条目，如日志/状态行）注册渲染器
+| 形态 | 写法 | 加载为 |
+|---|---|---|
+| 内联裸函数 | `(pi) => { ... }` | `<inline:1>` |
+| 内联命名 | `{ name: "audit", factory, hidden?, replaceable?, builtin? }` | `<inline:audit>` |
+| 扩展文件 | `export default function (pi: ExtensionAPI) { ... }` | 该文件路径 |
+| 内置扩展 | `{ name: "codemode", factory, replaceable: true, builtin: true }` | `builtin:codemode` |
 
-### 消息发送
-
-```ts
-pi.sendMessage<T>(message: {
-  customType: string;
-  content: T;
-  display?: string;
-  details?: unknown;
-}, options?: {
-  triggerTurn?: boolean;
-  deliverAs?: "steer" | "followUp" | "nextTurn";
-}): void
-
-pi.sendUserMessage(
-  content: string | (TextContent | ImageContent)[],
-  options?: { deliverAs?: "steer" | "followUp" }
-): void
-```
-
-`sendUserMessage` 在 Agent 空闲时立即触发 turn；流式中按 `deliverAs` 入队（steer/followUp）。`sendMessage` 默认不触发 turn（需显式 `triggerTurn: true`）。
-
-### 会话状态
-
-```ts
-pi.appendEntry<T>(customType: string, data?: T): void
-pi.setSessionName(name: string): void
-pi.getSessionName(): string | undefined
-pi.setLabel(entryId: string, label: string | undefined): void
-```
-
-### Shell 执行
-
-```ts
-pi.exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>
-```
-
-### 工具/Tools 管理
-
-```ts
-pi.getActiveTools(): string[]
-pi.getAllTools(): ToolInfo[]
-pi.setActiveTools(toolNames: string[]): void
-pi.getCommands(): SlashCommandInfo[]
-```
-
-`ToolInfo` = `Pick<ToolDefinition, "name" | "description" | "parameters" | "promptGuidelines"> & { sourceInfo: SourceInfo }`
-
-### 模型控制
+扩展文件必须 default-export **一个**函数；`export default [..]` 或 `export default {..}` 会被报 `Extension does not export a valid factory function`（测试 `an extension file must default-export one factory; arrays and objects are rejected`；函数形态可加载见测试 `additionalExtensionPaths load .ts extension files even when noExtensions is set`）。`{ name, path, factory }` 这种带路径的对象形态不存在：路径由 `additionalExtensionPaths`、设置 `extensions` 或自动发现给出。
 
 ```ts
-pi.setModel(model: Model<any>): Promise<boolean>
-pi.getThinkingLevel(): ThinkingLevel
-pi.setThinkingLevel(level: ThinkingLevel): void
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI): void {
+  pi.on("session_start", async (_event, ctx) => {
+    ctx.ui.notify("Extension ready.", "info");
+  });
+
+  pi.registerCommand("hello", {
+    description: "Say hello",
+    handler: async (args, ctx) => {
+      ctx.ui.notify(`Hello ${args || "world"}`, "info");
+    },
+  });
+}
 ```
 
-### Provider 注册（双重载）
+## 关键规则
 
-```ts
-// 重载 1：注册完整 pi-ai Provider 对象
-pi.registerProvider(provider: Provider): void
+- **事件全集必须与 [04](04-events.md) 的 12 / 11 / 29 分组一致**。本表只补载荷与返回值；时序、派发顺序和"订阅通道收不到"的判断不在本表重复。
+- **处理器按扩展加载顺序、再按注册顺序逐个 `await`**。`pi.on` 返回的反订阅只移除那一个处理器（测试 `extension handlers are awaited in registration order; subscribers are not awaited`；测试 `handlers run in extension load order and in registration order within one extension`；测试 `pi.on returns an unsubscribe function that removes only that registration`）。
+- **工厂函数是加载期执行**。不要在工厂里启动进程、定时器或连接；资源放到 `session_start` / `session_shutdown`。
+- **异步工厂会被等待**。工厂返回 `Promise` 时，pi 等它 resolve 后才进入 `session_start`（测试 `an async extension factory is awaited before session_start runs`）。
+- **`registerTool` 可在运行期调用**。工具立刻出现在 `pi.getAllTools()` 并可按名激活；`registerProvider` / `registerVirtualModel` / `registerMcpServer` 在加载期调用时排队到 runner 绑定后生效。
+- **`tool_result` 整体替换 `content` 时 `structuredContent` 会被丢掉**。要保留就一并返回 `structuredContent`。
+- **`tool_call` 里原地改 `event.input` 后不再做 schema 校验**。想拦截用 `{ block: true, reason }`。
+- **`message_end` 的替换必须同 role**。替换后的消息会原样进入会话历史（`agent-session.ts` 的 `_replaceMessageInPlace` 先改 `event.message`，随后 `appendMessage`），不只是影响本次请求。
+- **`setActiveTools` 忽略未知与 `hidden` 工具**。`codemode` / `deferred` 暴露的工具即使不激活也仍可被嵌套调用。
+- **`getSettings()` 返回显式合并的设置，不填默认值**。内存版里未设置的字段是 `undefined`（测试 `pi.getSettings() returns explicit settings; unset fields stay undefined in an in-memory manager`）；默认值查 `dist/core/settings-defaults.d.ts`。
 
-// 重载 2：注册静态配置
-pi.registerProvider(name: string, config: ProviderConfig): void
-```
+## 踩坑
 
-这是接入自定义模型的关键 API。ProviderConfig 主要字段（详见 [16-custom-provider.md](16-custom-provider.md)）：
-- `name?` — UI 显示名
-- `baseUrl` — API 端点
-- `apiKey` — 密钥（支持 `$ENV_VAR` 引用 / `!command` / 字面值）
-- `api` — API 格式。已知值：`"anthropic-messages"` / `"openai-responses"` / `"openai-completions"` / `"azure-openai-responses"` / `"openai-codex-responses"` / `"mistral-conversations"` / `"bedrock-converse-stream"` / `"google-generative-ai"` / `"google-vertex"` / `"pi-messages"`，也支持自定义 string
-- `streamSimple?` — 自定义流式处理器（用于非标准 API 格式）
-- `refreshModels?` — 模型列表刷新回调（支持 `/refresh` 命令动态拉取模型目录）
-- `models` — 模型列表（含 contextWindow, maxTokens, cost 等）
-- `headers` — 自定义请求头（可选，`Record<string, string>`）
-- `authHeader` — 默认 false。为 `true` 时用 API Key 自动添加 `Authorization: Bearer` 头（协议无关）。注意 openai-completions 下 SDK 已自动带 Bearer，此字段可省；主要给「要求 Bearer 的非 openai 协议代理」用
-- `oauth` — OAuth 配置（可选，含 `refreshToken(credentials, signal: AbortSignal)` 必须接收 signal 参数）
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `Extension does not export a valid factory function` | 文件导出数组、对象或非函数 | `export default function (pi: ExtensionAPI)` |
+| 扩展注册的工具/命令在运行期不见了 | `replaceable: true` 的被同名非替换扩展挤掉 | 改独立名字，或让替换方只注册独占名 |
+| 在 `session.subscribe` 里监听 `tool_call` 永不触发 | 29 个扩展专属事件只在 `pi.on` 派发 | 写成内联扩展工厂，见 [04](04-events.md) |
+| `pi.setModel()` 返回 `false` 且模型没变 | 该 provider 没配凭据 | 先 `registerProvider` / `setRuntimeApiKey`，或换有凭据的模型 |
+| `/cmd` 里 `pi.sendUserMessage()` 没有效果 | 命令经 `prompt()` 派发时该调用被静默丢弃 | 用 `pi.sendMessage(..., { triggerTurn: true })` |
+| `pi.on(...)` 处理器返回数字导致类型报错 | 箭头函数把 `push()` 的返回值当处理器返回值 | 改成带花括号的块体函数 |
+| 扩展里的 `ctx.ui.confirm()` 永远 `false` | 无界面时 UI 是空实现 | `bindExtensions({ uiContext })` 注入宿主实现，见 [D04](../scenarios/D04-confirm-destructive.md) |
+| 旧 `ctx` 报含 `stale` 的错误 | 会话替换 / reload 后旧上下文失效 | 在 `withSession` 回调里取新上下文，跨边界只传普通数据 |
+| 扩展里调 `ctx.newSession()` / `ctx.switchSession()` / `ctx.fork()` / `ctx.navigateTree()` 没有效果，也不报错 | 宿主没有在 `bindExtensions({ commandContextActions })` 里接入运行时，这些方法是空操作 | 传入 `commandContextActions`，映射见 [F02](../scenarios/F02-session-runtime.md)；或改成宿主直接调：`newSession` / `fork` / `switchSession` 在 `AgentSessionRuntime` 上，`waitForIdle` / `navigateTree` / `reload` 在 `runtime.session` 上 |
+| 工厂里启动的连接在会话之间残留 | 工厂在加载期执行，可能早于任何会话 | 资源移到 `session_start` / `session_shutdown` |
 
-```ts
-pi.registerProvider("my-proxy", {
-  baseUrl: "https://proxy.example.com",
-  apiKey: "$PROXY_API_KEY",
-  api: "anthropic-messages",
-  authHeader: true,            // 仅当代理要求 Bearer（而非 x-api-key）时；anthropic-messages 默认走 x-api-key
-  models: [{
-    id: "claude-sonnet-4-20250514",
-    name: "Claude 4 Sonnet (proxy)",
-    reasoning: false,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200000,
-    maxTokens: 16384
-  }]
-});
-```
+## 相关
 
-> 完整 Provider 对象注册详见 [16-custom-provider.md 模式 5](16-custom-provider.md#模式-5注册完整-pi-ai-provider-对象v0810)。
-
-### 扩展间事件总线（EventBus）
-
-```ts
-pi.events: EventBus  // 共享事件总线，用于扩展间通信
-```
-
-跨扩展通信的轻量级事件总线。与 `pi.on`（pi-agent 生命周期事件）不同，`pi.events` 用于扩展自定义事件，多个扩展之间可借此协调状态。详见 SDK 源码 `extensions/types.ts`。
-
-### Provider 反注册
-
-```ts
-pi.unregisterProvider(name: string): void
-```
-
-移除已注册的 provider 及其所有模型，恢复被覆盖的内置模型。若 provider 未注册则无操作（不抛错）。适用于 provider 热更新、测试清理等场景。
-
-```ts
-pi.unregisterProvider("my-proxy");
-```
-
-## ExtensionContext
-
-每个 event handler 的第二个参数 `ctx` 提供了操作上下文：
-
-| 属性/方法 | 类型 | 说明 |
-|-----------|------|------|
-| `ctx.ui` | `ExtensionUIContext` | 终端 UI 操作（CLI 专属；Web 二次开发通常用不到，本 skill 未收录详细文档，查 SDK 源码） |
-| `ctx.hasUI` | `boolean` | 是否有可用 UI（TUI/RPC 模式为 true，print/json 模式为 false） |
-| `ctx.mode` | `"tui" \| "rpc" \| "json" \| "print"` | **运行模式**。扩展可根据模式差异化行为：tui 有交互 UI；rpc/json 给 SDK 调用方；print 一次性输出 |
-| `ctx.cwd` | `string` | 当前工作目录 |
-| `ctx.isProjectTrusted()` | `() => boolean` | **项目是否被用户信任**。用于决定是否执行潜在危险操作（写文件、跑 bash 等） |
-| `ctx.sessionManager` | `ReadonlySessionManager` | 只读会话管理器（14 个只读方法的 Pick 子集，**含 `buildContextEntries()` 不含 `buildSessionContext()`**） |
-| `ctx.modelRegistry` | `ModelRegistry` | 模型注册表兼容包装器（内部委托 `ModelRuntime`） |
-| `ctx.model` | `Model<any> \| undefined` | 当前模型 |
-| `ctx.scopedModels` | `readonly ScopedModel[]` | 会话解析的模型作用域快照（来自 `--models` / `enabledModels` 设置，空 = 所有可用模型） |
-| `ctx.thinkingLevel?` | `ThinkingLevel \| undefined` | 当前思考等级（会话运行时提供时） |
-| `ctx.isIdle()` | `() => boolean` | Agent 是否空闲 |
-| `ctx.signal` | `AbortSignal \| undefined` | 当前 AbortSignal |
-| `ctx.abort()` | `() => void` | 中止当前操作 |
-| `ctx.shutdown()` | `() => void` | 关闭 pi |
-| `ctx.hasPendingMessages()` | `() => boolean` | 是否有待处理消息 |
-| `ctx.getContextUsage()` | `() => ContextUsage \| undefined` | 上下文用量 |
-| `ctx.compact()` | `(options?: CompactOptions) => void` | 触发压缩。`CompactOptions = { customInstructions?: string; onComplete?: (result: CompactionResult) => void; onError?: (error: Error) => void }` |
-| `ctx.getSystemPrompt()` | `() => string` | 获取当前系统提示词 |
-
-## ExtensionCommandContext（命令 handler 专用）
-
-命令 handler 的 ctx 额外提供：
-
-| 方法 | 类型 | 说明 |
-|------|------|------|
-| `waitForIdle()` | `() => Promise<void>` | 等待 Agent 空闲 |
-| `getSystemPromptOptions()` | `() => BuildSystemPromptOptions` | 获取系统提示词构建选项，可用于分析当前 system prompt 配置 |
-| `newSession(options?)` | `(options?: { parentSession?, setup?, withSession? }) => Promise<{ cancelled: boolean }>` | 创建新会话 |
-| `fork(entryId, options?)` | `(entryId: string, options?: { position?, withSession? }) => Promise<{ cancelled: boolean }>` | 从指定条目分叉 |
-| `navigateTree(targetId, options?)` | `(targetId: string, options?: { summarize?, customInstructions?, replaceInstructions?, label? }) => Promise<{ cancelled: boolean }>` | 导航会话树 |
-| `switchSession(sessionPath, options?)` | `(sessionPath: string, options?: { withSession? }) => Promise<{ cancelled: boolean }>` | 切换到其他会话文件 |
-| `reload()` | `() => Promise<void>` | 重载扩展/skills/prompts/themes |
-
-## ReplacedSessionContext（withSession 回调参数）
-
-`newSession()` / `fork()` / `switchSession()` 的 `withSession` 回调接收此上下文。它继承 `ExtensionCommandContext` 全部方法，并额外提供绑定到新会话的消息发送能力：
-
-| 方法 | 类型 | 说明 |
-|------|------|------|
-| `sendMessage<T>()` | `(message, options?) => Promise<void>` | 向新会话发送自定义消息（支持 `triggerTurn` / `deliverAs`） |
-| `sendUserMessage()` | `(content, options?) => Promise<void>` | 向新会话发送用户消息（支持 `deliverAs`） |
+- 事件时序与分组：[04](04-events.md)
+- 扩展基础与装载：[E02](../scenarios/E02-extension-basics.md) ｜ 资源加载器选项：[08](08-resource-loader.md)
+- 工具定义：[D01](../scenarios/D01-custom-tool.md) ｜ 工具拦截：[E01](../scenarios/E01-tool-intercept.md)
+- 生命周期钩子：[E04](../scenarios/E04-lifecycle-hooks.md)

@@ -1,205 +1,181 @@
-# 场景：替换或追加系统提示词 (A03)
+# A03 · 换系统提示词与人设
 
-## 什么时候用
+> 适用 1.8.0 ｜ 何时读：要把 pi 的"编码助手"人设换成产品人设、追加业务规则，或想知道最终发给模型的提示词由什么拼成 ｜ 核对来源：`dist/core/resource-loader.d.ts`、`dist/core/system-prompt.d.ts`、`dist/core/extensions/types.d.ts`、`examples/sdk/03-custom-prompt.ts`、`docs/sdk.md`、`validation/src/03-hooks.test.ts`、`validation/src/10-scenario-a.test.ts`
 
-自定义 Agent 的系统提示词——完全替换 pi 默认人设，或追加额外全局指令。
+## 目标与常见误区
 
-**三种"给 Agent 加指令"的方式，选哪个？**
+最常见的一步做错：以为 `systemPromptOverride` 换掉的就是模型看到的全部提示词。实际上它是**替换 preamble**；默认提示词是分节拼的，`docs`、`rules`、`tools` 这些节要么保留原样，要么在自定义 preamble 时整节消失。另一个常见错误是把 `DefaultResourceLoader.getSystemPrompt()` 当成最终提示词，它只返回你传入的那一段自定义源。
 
-| 方式 | 控制什么 | 何时生效 | 适合场景 |
-|------|---------|---------|---------|
-| **系统提示词**（本场景） | Agent 的**人格基调**——"你是谁、说话风格、全局行为约束" | 每次 LLM 调用都带，全 session 生效 | 换人设（中文助手/代码专家/海盗腔） |
-| [Skill](C01-custom-skill.md) | **按需查阅的知识库**——渐进式披露，Agent 用到才查 | Agent 主动调用 read 时 | 补充专业知识（框架文档、API 参考） |
-| [Context File](C03-context-files.md) (AGENTS.md/CLAUDE.md) | **项目级规则**——编码规范、架构约定、禁用项 | 每次 LLM 调用都带（包在 `<project_context>` 标签里） | 给特定项目加规则（目录结构、lint 规则） |
+这篇讲两个设置入口的区别、分节结构、怎么读到最终提示词，以及按请求替换的写法。
 
-**关键区别**：系统提示词是"Agent 是什么"，Context File 是"项目要求什么"。系统提示词替换会**移除** pi 的默认工具列表/guidelines（下文详述），而 Context File 永远只是**追加**到默认 prompt 之后。
+## 两个入口，别混用
 
-## 前置条件
+| 选项 | 类型 | 作用 |
+|---|---|---|
+| `systemPromptOverride` | `(base: string \| undefined) => string \| undefined` | 拿到发现的 `SYSTEM.md` 内容（没有则 `undefined`），返回值成为自定义 preamble |
+| `appendSystemPromptOverride` | `(base: string[]) => string[]` | 拿到发现的 `APPEND_SYSTEM.md` 列表，返回值**整体替换** addendum 的来源，不是追加；要保留 base 就返回包含它的数组 |
+| `systemPrompt` | `string` | 源。字符串是已存在文件路径时读文件，否则当字面文本（据 `src/core/resource-loader.ts` 的 `resolvePromptInput`） |
+| `appendSystemPrompt` | `string[]` | 同上，每一项都可以是路径或字面文本 |
 
-1. **安装 SDK**：`npm install @earendil-works/pi-coding-agent@0.83.0`
-2. **确认 cwd 和 agentDir**：
-   - `cwd`：项目根目录，决定从哪里开始向上查找 `AGENTS.md`/`CLAUDE.md`
-   - `agentDir`：pi 全局配置目录，默认 `~/.pi/agent/`，可用 `getAgentDir()` 获取（受 `PI_CODING_AGENT_DIR` 环境变量覆盖，见 config.ts）
-
-## 涉及 SDK
-
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `DefaultResourceLoader` | 资源加载器，承载提示词覆写逻辑 | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `createAgentSession` | 创建 session，接收 `resourceLoader` 参数 | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
-| `SessionManager` | 会话管理器（与 ResourceLoader 搭配使用） | [sdk_doc/12-session-manager.md](../sdk_doc/12-session-manager.md) |
-
-## 系统提示词如何被组装（★ 必读）
-
-**这是本场景最容易踩坑的地方**。你以为 `systemPromptOverride: () => "xxx"` 后 LLM 只看到 `"xxx"`——**不是**。
-
-pi 发给 LLM 的最终 system prompt 由 `buildSystemPrompt()` 组装，它根据 `customPrompt` 是否为 `undefined` 走两条不同分支：
-
-### 分支一：customPrompt 存在（你传了 systemPromptOverride 且返回非空字符串）
-
-以你的 `customPrompt` 为基础，**跳过** pi 的默认 prompt（工具列表/guidelines/pi 文档路径全部移除），但仍**自动追加**：
-
-| 追加项 | 何时追加 | 如何阻止 |
-|--------|---------|---------|
-| `appendSystemPrompt` | APPEND_SYSTEM.md 存在或你显式传入 | `appendSystemPromptOverride: () => []` |
-| **contextFiles** | cwd 或上层目录有 AGENTS.md/CLAUDE.md | `noContextFiles: true` |
-| **skills** | agentDir/cwd 下有 skill 文件 **且 read 工具可用** | `noSkills: true` |
-| `Current working directory` | **永远追加**，无法关闭 | 无法移除（system-prompt.ts 只无条件追加 `Current working directory`，日期/时间不在其中） |
-
-**源码**：system-prompt.ts。
-
-### 分支二：customPrompt 为 undefined（未传 override 或 override 返回 undefined）
-
-使用 pi 默认的完整 system prompt，包含：
-
-- `You are an expert coding assistant operating inside pi...`
-- Available tools 列表（来自 `selectedTools` + `toolSnippets`）
-- Guidelines（`promptGuidelines` 选项数组 + 硬编码默认，如 Be concise / Show file paths）
-- pi 文档路径（README/docs/examples 三个绝对路径）
-- 之后再追加 appendSystemPrompt / contextFiles / skills / cwd
-
-**源码**：system-prompt.ts。
-
-## 实现思路
-
-1. 创建 `DefaultResourceLoader`，传入 `systemPromptOverride` 或 `appendSystemPromptOverride`
-2. 调用 `loader.reload()` 使配置生效
-3. 创建 `createAgentSession({ resourceLoader: loader, sessionManager })`
-
-### 两个 override 的语义
-
-| override | `base` 参数 | 返回值 | 默认行为（不传 override 时） |
-|---------|-----------|-------|---------------------------|
-| `systemPromptOverride` | `string \| undefined`——来自 SYSTEM.md 文件内容（项目 `.pi/SYSTEM.md` > 全局 `~/.pi/agent/SYSTEM.md`，项目文件需项目受信；都没有则为 `undefined`）。若构造选项 `systemPrompt`（字符串）被显式传入，则 `base` 来自该选项的 resolvePromptInput 结果而非 SYSTEM.md 发现 | 你的返回值就是最终 customPrompt。返回 `undefined` 等于"不定制"，走 pi 默认 prompt | 读 SYSTEM.md 文件，无文件则 `undefined` |
-| `appendSystemPromptOverride` | `string[]`——仅依赖自动发现时最多 **1 个元素**（项目 `.pi/APPEND_SYSTEM.md` 或全局 `~/.pi/agent/APPEND_SYSTEM.md` 的内容，二选一；都没有则为 `[]`）。如果显式传入构造选项 `appendSystemPrompt: string[]`，则 `base` 包含对应数量元素 | 你的返回数组就是最终 append 内容 | 读 APPEND_SYSTEM.md（单个），无文件则 `[]` |
-
-**源码**：resource-loader.ts、resource-loader.ts。
-
-### 项目信任门槛（B 档）
-
-项目级 `.pi/SYSTEM.md` 和 `.pi/APPEND_SYSTEM.md` **仅在项目受信时**才会被发现。不受信时即使文件存在也会被跳过，直接回退到全局文件。
-
-- 信任状态由 `SettingsManager` 控制，或通过 `loader.reload({ resolveProjectTrust })` 回调决定
-- 详见 [sdk_doc/08-resource-loader.md §reload() 选项与项目信任](../sdk_doc/08-resource-loader.md)
-
-## 核心代码
-
-### 方式一：完全替换（真正"纯净"）
-
-替换 pi 默认 prompt 主体，同时关闭所有自动追加项（append / contextFiles / skills），让 customPrompt 是唯一的 prompt 主体（只剩日期和 cwd 会被追加，这两项无法移除）：
+服务端推荐用两个 `*Override`，因为文件发现的行为可以显式关掉；用 `systemPrompt` / `appendSystemPrompt` 时，一旦字符串恰好等于某个存在的路径，它会被当文件读取。
 
 ```ts
-import { getAgentDir, createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-const cwd = process.cwd();
-const agentDir = getAgentDir();
+const cwd = "/srv/work";
+const agentDir = "/srv/agent";
+const modelRuntime = await ModelRuntime.create({ authPath: `${agentDir}/auth.json`, modelsPath: null });
+const settingsManager = SettingsManager.inMemory({ cacheWarming: "off" }, { projectTrusted: false });
 
-const loader = new DefaultResourceLoader({
-  cwd, agentDir,
-  // 1. 替换默认 prompt 主体（pi 的工具列表/guidelines/pi 文档路径全部移除）
-  systemPromptOverride: () => "You are a helpful assistant. Keep answers short.",
-  // 2. 清空 append，防止 APPEND_SYSTEM.md 内容残留
-  appendSystemPromptOverride: () => [],
-  // 3. 关闭 context files，防止 AGENTS.md/CLAUDE.md 被自动注入
-  noContextFiles: true,
-  // 4. 关闭 skills，防止 skill 索引被自动注入
+const resourceLoader = new DefaultResourceLoader({
+  cwd,
+  agentDir,
+  settingsManager,
+  systemPromptOverride: () => "You are Acme's support agent. Answer from the tools and never invent account data.",
+  appendSystemPromptOverride: () => ["Never mention the underlying agent framework to the user."],
+  noExtensions: true,
   noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
 });
-await loader.reload();
+await resourceLoader.reload();
 
 const { session } = await createAgentSession({
-  resourceLoader: loader,
+  cwd,
+  agentDir,
+  modelRuntime,
+  resourceLoader,
+  settingsManager,
+  tools: [],
   sessionManager: SessionManager.inMemory(cwd),
 });
+await session.bindExtensions({ mode: "print" });
+console.log(session.systemPrompt);
 ```
 
-> **陷阱**：只设 `systemPromptOverride` + `appendSystemPromptOverride: () => []` **不够**——`buildSystemPrompt()` 仍会自动追加 cwd 下的 `AGENTS.md`/`CLAUDE.md` 和 skills。要真正纯净必须同时设 `noContextFiles: true` + `noSkills: true`。详见上方「系统提示词如何被组装」。
-
-### 方式二：只追加，不改人设
-
-保留 pi 默认 prompt（含工具列表/guidelines），只在末尾追加你的指令。适合"pi 默认人设 OK，但想加几条全局规则"：
+如果只想在默认 pi 提示词后面追加，**不要返回只含新增内容的数组**：返回值整体替换 base，`[extra]` 会让发现到的 `APPEND_SYSTEM.md` 一起丢掉；返回 `[...base, extra]` 没问题，返回新数组本身不是问题，丢掉 base 才是（测试 `appendSystemPromptOverride returns a replacement: an array without base drops the discovered APPEND_SYSTEM.md`）。
 
 ```ts
-const loader = new DefaultResourceLoader({
-  cwd, agentDir,
-  // base 来自 APPEND_SYSTEM.md（项目或全局，二选一），可能为空数组 []
-  appendSystemPromptOverride: (base) => [
-    ...base,
-    "Additional rules:\n- Always use Chinese to respond\n- Never modify files without asking",
-  ],
-});
-await loader.reload();
+import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import type { SettingsManager } from "@earendil-works/pi-coding-agent";
 
-const { session } = await createAgentSession({
-  resourceLoader: loader,
-  sessionManager: SessionManager.inMemory(cwd),
+declare const settingsManager: SettingsManager;
+
+const resourceLoader = new DefaultResourceLoader({
+  cwd: "/srv/work",
+  agentDir: "/srv/agent",
+  settingsManager,
+  appendSystemPromptOverride: (base) => [...base, "Always answer in Chinese."],
 });
 ```
 
-### 方式三：读取 SYSTEM.md 内容改写（条件替换）
+## 分节结构
 
-如果你**想保留 pi 的工具列表/guidelines**，只想改"你是谁"那部分——用 `systemPromptOverride` 的 `base` 参数读取默认内容并修改：
+`buildSystemPromptSections()` 按固定顺序产出。`preamble` 是裸文本，其余每节都用同名 XML 标签包起来，后续请求以"分节补丁"的形式增量更新。
+
+| 节 | 内容来自 | 自定义 preamble 时 |
+|---|---|---|
+| `preamble` | 默认 pi 人设，或 `systemPrompt` / `systemPromptOverride` | 被替换 |
+| `tools` | 已声明工具的 `promptSnippet` 列表 | **整节消失** |
+| `rules` | 工具的 `promptGuidelines` + 内置规则 | **整节消失** |
+| `docs` | pi 包内文档与示例路径 | **整节消失** |
+| `addendum` | `appendSystemPrompt` / `appendSystemPromptOverride` | 保留 |
+| `project_context` | `AGENTS.md` 类上下文文件 | 保留 |
+| `skills` | 已发现的 skill 摘要（且当前工具集能读文件） | 保留 |
+| `cwd` | 传入的 `cwd`，反斜杠归一为正斜杠 | **总是保留** |
+
+测试 `a custom prompt replaces the preamble and drops the default tools, rules and docs sections` 确认了前四行的关系；`A03: session.systemPrompt is the assembled prompt; the loader getter is only the custom source` 确认 `<cwd>` 在自定义提示词下仍然出现。
+
+自定义 preamble 的代价要算清楚：模型仍然通过 API 的工具声明拿到工具，但它不再看到工具用途和规则。业务规则、工具使用规范、禁止事项都要自己写进 preamble 或 addendum；给工具写 `promptGuidelines` 不会生效，因为 `rules` 节根本没被构建。
+
+## 读到最终提示词
+
+三个 getter 返回不同层次：
 
 ```ts
-const loader = new DefaultResourceLoader({
-  cwd, agentDir,
-  systemPromptOverride: (base) => {
-    // base 是 SYSTEM.md 的内容，没有该文件时为 undefined
-    // 注意：这里拿到的不是 pi 默认 prompt——pi 默认 prompt 由 buildSystemPrompt() 生成
-    // 你返回任何非空字符串，pi 默认 prompt 就会被完全替换
-    if (base) {
-      return base.replace("You are a helpful assistant", "You are a senior code reviewer");
-    }
-    return "You are a senior code reviewer who focuses on security.";
-  },
-});
-await loader.reload();
+import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+declare const session: AgentSession;
+declare const ctx: ExtensionContext;
+
+console.log(session.systemPrompt); // 最终渲染结果，含尚未发给模型的分节变化
+console.log(ctx.getSystemPrompt()); // 扩展处理器里看到的同一份最终文本
+console.log(session.resourceLoader.getSystemPrompt()); // 只是自定义源；没有自定义时为 undefined
 ```
 
-> **注意**：`base` 是 SYSTEM.md 文件内容，**不是** pi 的默认 prompt 文本。pi 的默认 prompt 在 `buildSystemPrompt()` 里硬编码（system-prompt.ts），无法被读取和修改——你只能选择"用 customPrompt 完全替换"或"不传 customPrompt 让 pi 用默认"。
+没有 `session.getSystemPrompt()` 这个方法。`AgentSession` 上是 `get systemPrompt()`；`getSystemPrompt()` 只存在于资源加载器与扩展上下文上。
 
-## 从文件读取提示词（B 档）
+## 按请求替换
 
-`systemPrompt` / `appendSystemPrompt` 构造选项可以**直接传文件路径或字符串**，`resolvePromptInput()` 会自动判断：传路径且文件存在则读取内容，否则当作字面字符串。详见 [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md)。
+`before_agent_start` 的处理器可以返回 `{ systemPrompt }`，这一次运行的全部请求都使用这段文本。它不是"追加"，而是整体替换；下一次运行如果没有处理器再返回，会回到会话的常规提示词。
 
 ```ts
-const loader = new DefaultResourceLoader({
-  cwd, agentDir,
-  systemPrompt: "/path/to/my-prompt.txt",  // 文件路径或字面字符串
-});
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+
+const perRequest: ExtensionFactory = (pi) => {
+  pi.on("before_agent_start", (event) => {
+    if (event.messageType !== "user") return undefined;
+    return { systemPrompt: `You are Acme support. The customer asked: ${event.prompt}` };
+  });
+};
 ```
 
-**源码**：resource-loader.ts。
+处理器拿到的 `event.systemPromptOptions` 是可变的 `NormalizedBuildSystemPromptOptions`：可以改 `sections`、`appendSystemPrompt`、`selectedTools` 等分节输入，让后续处理器和最终构建看到修改。返回值里的 `systemPrompt` 优先级最高，且是"强制文本"：它会投影到本次请求的头部，不会覆盖会话里已持久化的分节。
 
-## 扩展层动态替换 system prompt（B 档）
+## 工具自带的提示词片段
 
-除了 ResourceLoader 层的 override，扩展层也可以在**每次 `prompt()` 调用时**（agent loop 启动前，且一次 prompt 只触发一次）**动态替换** system prompt：
+默认提示词下，工具可以用 `promptSnippet` 进入 `tools` 节，用 `promptGuidelines` 进入 `rules` 节；两者都只在**工具处于激活状态**且**没有自定义 preamble**时出现。
 
 ```ts
-pi.on("before_agent_start", (event) => {
-  // 返回 systemPrompt 字段会替换本轮的 system prompt
-  // 多个扩展同时返回时按注册顺序链式应用
-  return {
-    systemPrompt: event.systemPrompt + "\n\nExtra rule for this turn.",
-  };
-});
+import { Type } from "typebox";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+
+const searchSchema = Type.Object({ query: Type.String() });
+
+const search: ToolDefinition<typeof searchSchema> = {
+  name: "search",
+  label: "Search",
+  description: "Searches Acme records.",
+  promptSnippet: "Search Acme records",
+  promptGuidelines: ["Use search before answering billing questions."],
+  parameters: searchSchema,
+  execute: async (_toolCallId, params) => ({
+    content: [{ type: "text", text: params.query }],
+    details: {},
+  }),
+};
 ```
 
-> **handler 签名**：`(event, ctx) => result`。当前已组装好的 system prompt 放在 **event 参数** 上（`event.systemPrompt`）；若要在 handler 内部读取当前 prompt，用 ctx 的**方法** `ctx.getSystemPrompt()`。注意 ctx 上**没有** `systemPrompt` 属性——写成 `ctx.systemPrompt` 会拿到 `undefined`。
+测试 `A03: promptSnippet and promptGuidelines appear in the default prompt, not under a custom prompt` 确认。
 
-**与 ResourceLoader override 的区别**：
+## 为什么产品要换掉默认人设
 
-| 维度 | ResourceLoader override | `before_agent_start` 事件 |
-|------|------------------------|--------------------------|
-| 生效时机 | session 创建时一次定型 | **每次 prompt() 调用触发一次**（一次 prompt 可能跑多轮 turn，但 `before_agent_start` 只发一次） |
-| 能否动态变化 | 不能，reload 后固定 | 能，基于运行时状态（用户消息、上下文等） |
-| 拿到的 base | SYSTEM.md 文件内容 / APPEND_SYSTEM.md 数组 | 当前已组装好的完整 system prompt |
+默认 preamble 自称"a coding assistant running inside pi, a coding agent harness"；`docs` 节还会给模型 pi 的本地文档与示例路径。对终端用户产品，这会做两件不该做的事：把实现框架暴露给用户，以及让模型把"读 pi 文档、改 harness"当成合法任务。换 preamble 是产品边界，不是文案优化。
 
-**源码**：extensions/types.ts（`BeforeAgentStartEvent` / `BeforeAgentStartEventResult` 类型定义）、extensions/runner.ts（`emitBeforeAgentStart` 的链式应用逻辑）。
+## 关键规则
 
-## 变体与延伸
+- **换人设 = 换 preamble，不等于换全部提示词**。要连 `docs` 一起去掉，必须用自定义 preamble；只追加 addendum 会保留默认 pi 人设和文档指引。
+- **`appendSystemPromptOverride` 接收 base 并返回最终列表**。返回值整体替换 base；只返回 `[extra]` 会静默丢掉发现的 `APPEND_SYSTEM.md`，返回 `[...base, extra]` 才是"追加"。
+- **自定义 preamble 会丢工具规则**。要么把规则写进 preamble，要么别用自定义 preamble、改用 addendum 做增量。
+- **`session.systemPrompt` 是唯一可靠的"模型将看到什么"**。loader 的 getter 是输入源，不是结果。
+- **按请求替换用 `before_agent_start`**。它的返回文本只作用于该次运行，不会改写持久化的分节。
 
-- 同时加载 Skill → 见 [场景 C01](C01-custom-skill.md)
-- 同时注入上下文文件 → 见 [场景 C03](C03-context-files.md)
-- 扩展层 `context.getSystemPrompt()` 读取当前 prompt → 见 [sdk_doc/07-extensions-api.md](../sdk_doc/07-extensions-api.md)
-- ResourceLoader 完整选项表 → 见 [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md)
+## 踩坑
+
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 换了提示词，模型还是自称 pi、还去读 pi 文档 | 只改了 preamble；`docs` 节在默认提示词里仍在 | 用 `systemPromptOverride` 整体替换；或接受默认人设只追加业务规则 |
+| `session.getSystemPrompt is not a function` | 那是资源加载器 / 扩展上下文的 API | 会话上读 `session.systemPrompt` |
+| `loader.getSystemPrompt()` 是 `undefined`，但会话提示词正常 | 没有自定义源；默认提示词由构建器生成 | 读 `session.systemPrompt` 或捕获请求 |
+| 自定义 preamble 后 `promptGuidelines` 没进提示词 | `rules` 节只在默认 preamble 分支构建 | 把规则写进 preamble / addendum |
+| 自建 loader 的 `getSystemPrompt()` 一直为空 | 构造后没有 `reload()` | `await resourceLoader.reload()` 再创建会话 |
+| 追加的 `APPEND_SYSTEM.md` 消失 | `appendSystemPromptOverride` 的返回值替换了 base | 返回 `[...base, ...]` |
+| `systemPrompt: "PROMPT.md"` 没有按字面文本生效 | 该路径存在，被当成文件读了 | 用 `systemPromptOverride` 返回字面文本；或确认路径不存在 |
+| `before_agent_start` 返回的提示词下一次运行就没了 | 它是按请求的强制覆盖 | 需要长期生效就改 loader 的源，而不是只挂事件 |
+
+## 相关
+
+- 提示词各节由哪些资源决定：[sdk_doc/08](../sdk_doc/08-resource-loader.md)
+- 上下文文件与注入边界：[C03](C03-context-files.md)
+- `before_agent_start` 与其他生命周期钩子：[E04](E04-lifecycle-hooks.md) ｜ 事件全集：[sdk_doc/04](../sdk_doc/04-events.md)

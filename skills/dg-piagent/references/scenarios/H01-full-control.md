@@ -1,206 +1,180 @@
-# 场景：完全手动组装所有组件 (H01)
+# H01 · 完全手动组装所有组件
 
-## 这是什么
+> 适用 1.8.0 ｜ 何时读：`createAgentSession` 的默认装配不够用，或你不想让 SDK 替你选模型、建工具、读盘 ｜ 核对来源：`examples/sdk/12-full-control.ts`、`dist/core/sdk.d.ts`、`dist/core/agent-session.d.ts`（`AgentSessionConfig`）、`src/core/sdk.ts`、`validation/src/17-scenario-h1.test.ts`
 
-**完全手动组装** = 绕过 `createAgentSession()` 的"缺省即自动创建"行为，自己 `new` 出每一个组件（`AuthStorage` / `ModelRegistry` / `SettingsManager` / `SessionManager` / `ResourceLoader`），然后一股脑传给 `createAgentSession()`。
+## 目标与常见误区
 
-适合：
+官方示例 12 的"完全手动"**仍然调用 `createAgentSession`**：它只是把每个组件换成自己传的，让 SDK 跳过所有默认装配。真正直接 `new AgentSession` 也可以，但这时连"组件已经接好"这件事都要自己保证。
 
-- 想完全控制系统提示词、扩展、技能、提示词模板的来源（比如从数据库或远程拉取，而不是从 `~/.pi/agent/` 读文件）
-- 想完全控制会话持久化路径（比如把会话写到加密存储，而不是默认 JSONL 文件）
-- 想注入测试用的 in-memory 组件，避免任何文件 I/O
+两个最容易带错的假设：
 
-**不是什么**：
+- 以为手动组装后 `AgentSession` 还会替你选模型、定推理档位、解析 `defaultTools`。不会：模型选择、档位截断与 `defaultTools` 解析都在 `createAgentSession` 里，不在 `AgentSession` 构造函数里；构造函数仍会登记内置工具定义，并按 `initialActiveToolNames` 激活（省略时四个内置工具，见下文）（测试 `a manual AgentSession with initialActiveToolNames omitted activates the four built-in tools and writes no model/thinking entries`）。
+- 以为传一个实现 `ResourceLoader` 接口的字面量就够了。`getExtensions()` 里的 `runtime` 必须是 `createExtensionRuntime()` 的产物；用 `undefined` 或自制对象，构造函数在 `new ExtensionRunner` 时就崩。
 
-- **不改 Agent loop 的执行逻辑**——`Agent` 内部的"LLM 调用 → 工具执行 → 循环"流程由 SDK 固定，本场景只换"喂给 Agent 的资源"，不换"Agent 怎么用资源"。要改 loop 行为得用 [扩展层 hooks](../sdk_doc/07-extensions-api.md)（`before_agent_start` / `context` / `tool_call` 等）
-- **不换 Agent 类本身**——`createAgentSession()` 内部 `new Agent(...)`，用户没有改 Agent 类的入口。要换 Agent 类只能用更底层的 `agent-core` 包，绕开 `createAgentSession`
+## 组件分工
 
-## 什么时候用 / 不用会怎样
+| 组件 | 负责什么 | 你怎么换 |
+|---|---|---|
+| `ModelRuntime` | 模型目录、凭据、按模型解析鉴权、把请求分发给 provider | 换 provider（`registerProvider` / `registerNativeProvider`），不是换整个 runtime。`AgentSession` 构造时用它建 `new ModelRegistry(modelRuntime)`，鸭子类型对象不行 |
+| `SettingsManager` | 压缩、重试、缓存预热、默认工具等运行时设置 | `SettingsManager.inMemory(...)`；文件版会读写 `agentDir` 下的设置 |
+| `SessionManager` | 会话历史的唯一权威，条目树、分支、JSONL 落盘 | `inMemory(cwd)` 或 `create(cwd)` / `open(path)`；没有"自定义存储后端"选项，要进自己的库就按 [F01](F01-session-persistence.md) 读条目 |
+| `ResourceLoader` | 扩展、skill、提示词模板、主题、上下文文件、基础系统提示词 | 最容易替换：任何实现该接口的对象都行，官方示例就是一个字面量。见下方骨架 |
+| `Agent`（`pi-agent-core`） | 底层循环：发请求、执行工具、队列、消息状态 | 构造参数里有 `streamFn`、`beforeToolCall`、`afterToolCall`、`finishTurn`、`prepareRequest` 等 `createAgentSession` 不暴露的钩子 |
+| `AgentSession` | 在 `Agent` 之上加持久化、工具注册表、扩展、压缩、重试、cache warmer、鉴权路由 | 一个会话一个；配置项见下一节 |
+| `ExtensionRunner` | 派发扩展事件、执行处理器 | 由 `AgentSession` 在构造时从 `resourceLoader.getExtensions()` 建出来，不是构造参数 |
 
-| 场景 | 用 H01 | 不用会怎样 |
-|------|-------|----------|
-| 系统提示词要从数据库读，不读 `~/.pi/agent/AGENTS.md` | ✅ 手写 `ResourceLoader.getSystemPrompt()` | 默认 `DefaultResourceLoader` 会按"全局 → 父目录 → 当前目录"顺序扫 `AGENTS.md` / `CLAUDE.md` |
-| 会话要写到加密存储 / 自定义目录 | ✅ 手写 `SessionManager` 子类或用 `SessionManager.create(cwd, customDir)` | 默认 `~/.pi/agent/sessions/<encoded-cwd>/` |
-| 单元测试，不能有文件 I/O | ✅ 全部用 `.inMemory()` 工厂 | 默认会创建文件，污染测试环境 |
-| 只想关掉某个具体资源（如不要扩展） | ❌ 用 `DefaultResourceLoader({ noExtensions: true })` 更简单 | 本场景是"全手写"，杀鸡用牛刀 |
-| 只想换模型 provider | ❌ 见 [H02 自定义 Provider](H02-custom-provider.md) | H01 是"换基础设施"，不是"换模型" |
+`AgentSessionConfig` 的必填字段（`dist/core/agent-session.d.ts`）：`agent`、`sessionManager`、`settingsManager`、`cwd`、`resourceLoader`、`modelRuntime`。可选字段里常用的是 `initialActiveToolNames`、`customTools`、`allowedToolNames`、`excludedToolNames`、`cacheWarmer`、`scopedModels`、`sessionStartEvent`。
 
-## ⚠️ 最大陷阱：双 cwd 不一致
-
-**`createAgentSession` 不回填 cwd 给你传入的自定义组件**。
+## 完整骨架
 
 ```ts
-// 错误：sessionManager 的 cwd 永远是 process.cwd()
-const sessionManager = SessionManager.inMemory();  // ← 内部 cwd = process.cwd()
-const { session } = await createAgentSession({
-  cwd: "/my/project",          // ← 这个 cwd 只给 AgentSession 自己
-  sessionManager,               // ← sessionManager.getCwd() 仍是 process.cwd()
-});
-// 后果：sessionManager 写会话头里的 cwd 字段 = process.cwd()，不是 /my/project
-// session.sessionManager.getCwd() ≠ session 实际工作的 cwd
-```
-
-`createAgentSession` 内部逻辑（sdk.ts 的 `createAgentSession`）：
-
-- `cwd = resolvePath(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd())` —— 先看你传的 `cwd`，没有再问 `sessionManager.getCwd()`，最后 fallback 到 `process.cwd()`
-- 但**只读取，不写入**——拿到的 cwd 不会反向 set 给 sessionManager
-
-**正确做法**：自定义组件创建时就传 cwd，让两边的 cwd 一致。
-
-```ts
-const cwd = "/my/project";
-const sessionManager = SessionManager.inMemory(cwd);  // ← 显式传
-const { session } = await createAgentSession({ cwd, sessionManager });
-```
-
-## 涉及 SDK
-
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `getBuiltinModel(provider, id)` | 从内置 catalog 读取模型定义（不查 ModelRuntime） | [sdk_doc/05-auth-model-registry.md](../sdk_doc/05-auth-model-registry.md) |
-| `ModelRuntime.create(options?)` | 推荐入口：创建模型 + 认证运行时。默认 `~/.pi/agent/auth.json` + `~/.pi/agent/models.json` | [sdk_doc/05-auth-model-registry.md](../sdk_doc/05-auth-model-registry.md) |
-| `SettingsManager.inMemory(settings)` | 创建无文件 I/O 的设置管理器 | [sdk_doc/13-settings-manager.md](../sdk_doc/13-settings-manager.md) |
-| `SessionManager.inMemory(cwd?)` | 创建无文件持久化的会话管理器。**cwd 必须显式传，否则固定为 `process.cwd()`** | [sdk_doc/12-session-manager.md](../sdk_doc/12-session-manager.md) |
-| `ResourceLoader` 接口 | 手写资源加载器（签名见下方） | [sdk_doc/08-resource-loader.md](../sdk_doc/08-resource-loader.md) |
-| `createAgentSession(options)` | 手动传所有组件。传入自定义组件就替代默认，不会"禁用"——缺省组件仍会自动创建 | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
-
-> ⚠️ `AuthStorage` 不再从包根导出，`ModelRegistry.create()` 静态工厂已删除（但 `ModelRegistry` 类本身仍从包根导出，作为扩展层同步兼容门面），`createAgentSession` 的 options 只接 `modelRuntime`，不接 `authStorage` / `modelRegistry`。H01 场景里的「自底向上创建组件」从「先建 AuthStorage → 再建 ModelRegistry」简化为「一步 `ModelRuntime.create()`」。
-
-> **`createAgentSessionServices` 不适合本场景**：它内部强制 `new DefaultResourceLoader(...)`（agent-session-services.ts 的 `createAgentSessionServices`），不支持传入自定义 `ResourceLoader`。本场景的核心就是手写 ResourceLoader，所以必须直接用 `createAgentSession`。
-
-## 组件依赖关系
-
-```
-ModelRuntime（含认证 + 模型列表）
-                   │
-                   ├── settingsManager ── DefaultResourceLoader
-                   │                    （createAgentSession 内部自动创建）
-                   │
-createAgentSession ─┤
-                   │
-                   ├── sessionManager    ← 你提供就用你的，不提供就 SessionManager.create(cwd)
-                   │
-                   └── resourceLoader    ← 你提供就用你的，不提供就 DefaultResourceLoader
-                                          （会自动调 .reload()）
-```
-
-**关键点**：`ModelRuntime` / `SettingsManager` / `SessionManager` / `ResourceLoader` 之间通过 `createAgentSession` 的 options 组装，**互相不直接引用**（ModelRuntime 自带 credentials，不再依赖外部 AuthStorage；`DefaultResourceLoader` 需要 `SettingsManager`，但构造时 `settingsManager` 可选——缺省自动 `SettingsManager.create(cwd, agentDir)` 会创建文件 I/O；如想要无 I/O，必须显式传 `SettingsManager.inMemory()`）。手写 ResourceLoader 时不必注入 SettingsManager——你要什么自己读。
-
-## ResourceLoader 接口签名
-
-完整签名（`ResourceLoader` 接口，含 11 个方法）。⚠️ 其中 `getSystemPromptSource` / `getAppendSystemPromptSources` 是 v0.83.0 新增方法，当前发布版（v0.80.x）的 d.ts 只有 9 个方法——v0.80.x 用户去掉这两行即可编译通过：
-
-```ts
-interface ResourceLoader {
-  // 扩展：返回 LoadExtensionsResult（不是数组！）
-  getExtensions(): LoadExtensionsResult;
-  // { extensions: Extension[]; errors: Array<{path;error}>; runtime: ExtensionRuntime }
-
-  // 技能/提示词/主题：都返回带 diagnostics 的对象
-  getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
-  getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
-  getThemes(): { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
-
-  // agents.md 文件
-  getAgentsFiles(): { agentsFiles: Array<{ path: string; content: string }> };
-
-  // 系统提示词
-  getSystemPrompt(): string | undefined;
-  getSystemPromptSource(): { path: string } | undefined;   // ⚠️ v0.83.0 新增，v0.80.x 发布版不含此方法
-  getAppendSystemPrompt(): string[];  // 追加到系统提示词末尾
-  getAppendSystemPromptSources(): Array<{ path: string }>; // ⚠️ v0.83.0 新增，v0.80.x 发布版不含此方法
-
-  // 路径扩展（运行时添加扩展/技能/提示词路径）
-  extendResources(paths: ResourceExtensionPaths): void;
-
-  // 重新加载（createAgentSession 不会调，需要你自己调或在适当时机调）
-  reload(options?: ResourceLoaderReloadOptions): Promise<void>;
-}
-```
-
-**注意**：`getExtensions` / `getSkills` / `getPrompts` / `getThemes` / `getAgentsFiles` 必须返回带正确形状的对象（不能返回 `[]`）；`getAppendSystemPrompt` / `getAppendSystemPromptSources` 返回数组类型，可返回空数组 `[]`；`getSystemPrompt` 返回 `string | undefined`，`extendResources` 返回 `void`。下面是最小可用模板。
-
-## 核心代码
-
-> ⚠️ 以下代码中 `getSystemPromptSource` / `getAppendSystemPromptSources` 需要 v0.83.0+。v0.80.x 用户去掉这两个方法即可编译通过。
-
-```ts
-import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "@earendil-works/pi-agent-core";
 import {
-  ModelRuntime,
-  createAgentSession,
+  AgentSession,
   createExtensionRuntime,
-  type ResourceLoader,
+  ModelRuntime,
   SessionManager,
   SettingsManager,
+  type ResourceLoader,
 } from "@earendil-works/pi-coding-agent";
 
-// 1. 显式定 cwd——后面所有组件都用它
-const cwd = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), "pi-manual-"));
+const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
 
-// 2. 手写 ResourceLoader——完全控制所有资源
-const myLoader: ResourceLoader = {
-  getExtensions: () => ({
-    extensions: [],            // 不加载任何扩展
-    errors: [],
-    runtime: createExtensionRuntime(),  // 最小可用空 runtime；实际需要扩展功能时见 sdk_doc/08
-  }),
+const model = modelRuntime.getModel("anthropic", "claude-sonnet-4-6");
+if (!model) throw new Error("model is not in the catalog");
+if (!modelRuntime.hasConfiguredAuth(model.provider)) throw new Error(`no credential for ${model.provider}`);
+
+const settingsManager = SettingsManager.inMemory({ cacheWarming: "off" }, { projectTrusted: false });
+const sessionManager = SessionManager.inMemory(dir);
+
+// The extension runner writes onto this object; a plain {} crashes with
+// "Cannot set properties of undefined (setting 'reportError')".
+const runtime = createExtensionRuntime();
+const resourceLoader: ResourceLoader = {
+  getExtensions: () => ({ extensions: [], errors: [], runtime }),
   getSkills: () => ({ skills: [], diagnostics: [] }),
   getPrompts: () => ({ prompts: [], diagnostics: [] }),
   getThemes: () => ({ themes: [], diagnostics: [] }),
   getAgentsFiles: () => ({ agentsFiles: [] }),
-  getSystemPrompt: () => "You are a custom assistant.",
-  getSystemPromptSource: () => undefined,              // ⚠️ v0.83.0 新增必需方法，v0.80.x 删除此行
+  getSystemPrompt: () => "You are Acme's support agent. Read files with the read tool and answer briefly.",
+  getSystemPromptSource: () => undefined,
   getAppendSystemPrompt: () => [],
-  getAppendSystemPromptSources: () => [],              // ⚠️ v0.83.0 新增必需方法，v0.80.x 删除此行
+  getAppendSystemPromptSources: () => [],
   extendResources: () => {},
   reload: async () => {},
 };
 
-// 3. 创建 ModelRuntime（一步到位，不再分 AuthStorage + ModelRegistry）
-//    ⚠️ 无参数调用 ModelRuntime.create() 默认读 ~/.pi/agent/auth.json + ~/.pi/agent/models.json
-//    如果下面 createAgentSession 传了 agentDir（如 "/my/.pi"），两边的路径会不一致！
-//    解决：要么也给 ModelRuntime.create 传对应的 authPath/modelsPath，要么统一不传 agentDir
-const modelRuntime = await ModelRuntime.create();
-
-// 4. 把所有组件传给 createAgentSession（只接 modelRuntime，不接 authStorage/modelRegistry）
-const { session } = await createAgentSession({
-  cwd,                                               // ← 显式传
-  model: getBuiltinModel("anthropic", "claude-sonnet-4-20250514"),
-  resourceLoader: myLoader,
-  tools: ["read", "bash"],
-  sessionManager: SessionManager.inMemory(cwd),      // ← 显式传 cwd
-  settingsManager: SettingsManager.inMemory({}),
-  modelRuntime,
+const agent = new Agent({
+  initialState: {
+    systemPrompt: "", // seeded; the loader's prompt replaces it on the first request
+    model,
+    thinkingLevel: "off",
+    tools: [],
+    messages: [],
+  },
+  streamFn: (requestModel, context, options) => modelRuntime.streamSimple(requestModel, context, options),
 });
 
-// 5. 用 try/finally 保证 dispose
-// dispose 会取消所有进行中的 LLM 调用、abort 重试/压缩/分支总结
-// 不调会导致进程挂起（agent 内部的 subscribe 没解绑）
-try {
-  await session.prompt("hello");
-} finally {
-  session.dispose();
-}
+const session = new AgentSession({
+  agent,
+  sessionManager,
+  settingsManager,
+  cwd: dir,
+  resourceLoader,
+  modelRuntime,
+  initialActiveToolNames: [], // [] exposes nothing; omitting it exposes read/bash/edit/write
+});
+
+await session.bindExtensions({ mode: "print", onError: (error) => console.error(error.event, error.error) });
+
+await session.prompt("Summarize this directory.");
+console.log(session.getLastAssistantText());
+
+await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+session.dispose();
 ```
 
-## 变体与延伸
+这个骨架里，基础提示词来自 `resourceLoader.getSystemPrompt()`；`getAppendSystemPrompt()` 的每一段进 `<addendum>` 节，`<cwd>` 节总是追加。工具声明不依赖提示词，由系统消息单独发给模型（测试 `manual assembly runs on exactly the components passed and writes no model/thinking entries`、`appendSystemPrompt lands in an addendum section and context files in project_context`、`a faux response function sees the transcript context, current prompt and declared tools`）。
 
-| 变体 | 怎么改 | 参考 |
-|------|-------|------|
-| 自定义 model provider | 实现 `Provider` 接口 + `ModelRegistry.registerProvider(provider: Provider)` 或 `ModelRegistry.registerProvider(name: string, config: ProviderConfigInput)` | [H02 自定义 Provider](H02-custom-provider.md) |
-| 把会话写到自定义目录 | `SessionManager.create(cwd, "/my/custom/dir")` | [sdk_doc/12-session-manager.md](../sdk_doc/12-session-manager.md) |
-| 完全用文件持久化（不用 inMemory） | 全部用 `.create()` 工厂，不传任何组件给 `createAgentSession`——这就是默认行为，不需要 H01 | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
-| 创建 AgentSessionRuntime 管理生命周期（cwd 切换、服务热重载） | 用 `createAgentSessionRuntime()` | [场景 F02](F02-session-runtime.md) |
-| 同时注入自定义工具 | `createAgentSession({ customTools: [...] })` | [sdk_doc/06-tools.md](../sdk_doc/06-tools.md) |
-| 关掉某些默认工具 | `createAgentSession({ excludeTools: ["bash"] })` | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
-| 自定义 `~/.pi/agent` 目录位置 | `createAgentSession({ agentDir: "/my/.pi" })`，所有默认路径都会基于它 | [sdk_doc/01-create-agent-session.md](../sdk_doc/01-create-agent-session.md) |
+## createAgentSession 替你做了什么
 
-## 常见误期待与陷阱
+按 `src/core/sdk.ts` 的顺序。手动组装时，每一项都变成你的责任：
 
-1. **"我传了 cwd 给 createAgentSession，sessionManager 应该也用这个 cwd"** —— 错。createAgentSession 只读不写，自定义 sessionManager 必须自己传 cwd。详见上方"双 cwd 陷阱"。
-2. **"我手写了 ResourceLoader 就能改变 Agent loop"** —— 错。ResourceLoader 只决定"喂什么资源"，Agent loop 的执行逻辑（stream → tool → 流式回放）由 SDK 固定。要改 loop 行为用扩展层 hooks。
-3. **"getExtensions 返回 `[]` 就行"** —— 类型错。返回的是 `LoadExtensionsResult` 对象，含 `extensions` / `errors` / `runtime` 三字段。其他 get* 方法同理（见上方签名）。
-4. **"用 `createAgentSessionServices` 更高级，我手写 ResourceLoader 也传给它"** —— 错。该函数不支持自定义 ResourceLoader，强制 `DefaultResourceLoader`。
-5. **"`getModel()` 就是查 ModelRegistry"** —— 错。`getModel`（compat.ts）是已废弃的别名，指向 `getBuiltinModel`，从内置 catalog 读静态模型定义。要查运行时用 `modelRuntime.getModel(provider, id)`（实例方法，非导出函数）。
-6. **"dispose 可调可不调"** —— 错。`agent.subscribe` 内部订阅没解绑，进程会挂起。`try/finally` 必备。
+| 步骤 | 不做的后果 |
+|---|---|
+| 解析 `cwd` / `agentDir`，建默认 runtime、设置、会话 | 路径和存储全要自己给 |
+| 选模型：参数 → 会话记录 → 设置默认 → 第一个有凭据的模型；都没有时给 `modelFallbackMessage` 和 `unknown/unknown` 占位模型 | `agent.state.model` 为空时，`prompt()` 抛 "No model selected" |
+| 定推理档位（默认 `medium` 再按模型截断） | 手动给什么就是什么，不做能力截断 |
+| 往会话写 `model_change` 与 `thinking_level_change` 初始条目 | 恢复会话时没有模型/档位记录，只能落到设置默认（测试 `manual assembly runs on exactly the components passed and writes no model/thinking entries`、`a resumed session without model/thinking entries falls back to the settings defaults`） |
+| 处理 `defaultTools`、`tools`、`excludeTools`、`+name`/`-name` 校验 | 只有 `initialActiveToolNames` 生效；不传时用四个内置工具（测试 `a manual AgentSession with initialActiveToolNames omitted activates the four built-in tools and writes no model/thinking entries`、`manual assembly runs on exactly the components passed and writes no model/thinking entries`） |
+| 建 `DefaultResourceLoader` 并 `reload()` | 你传的 loader 不会被 reload；资源要自己就绪 |
+| 建 cache warmer，接 `before_provider_request` / `after_provider_response` / `provider_stream_event` 钩子 | 不传 `cacheWarmer` 就没有缓存预热；这些 provider 钩子也没有 |
+| 把 `agent.streamFunction` 标记为 `ModelRuntime` 的流函数（摘要鉴权用） | 摘要路径会走自己的鉴权解析 |
+| 构造 `AgentSession`，**但不调用 `bindExtensions()`** | 手动同样必须自己调用，否则 `session_start` 永不派发，扩展不初始化 |
+
+如果你只想换一两个组件，用 `createAgentSession` 注入更省事；除了 `streamFn` 这类 `Agent` 钩子之外，它能覆盖大部分手动场景：
+
+```ts
+import type { Api, Model } from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ResourceLoader,
+} from "@earendil-works/pi-coding-agent";
+
+declare const cwd: string;
+declare const agentDir: string;
+declare const modelRuntime: ModelRuntime;
+declare const settingsManager: SettingsManager;
+declare const sessionManager: SessionManager;
+declare const resourceLoader: ResourceLoader;
+declare const model: Model<Api>;
+
+const { session } = await createAgentSession({
+  cwd,
+  agentDir,
+  modelRuntime,
+  model,
+  resourceLoader,
+  sessionManager,
+  settingsManager,
+  thinkingLevel: "off",
+  tools: [],
+});
+// Injection does not change two things: the loader is not reloaded, extensions are not bound.
+await session.bindExtensions({ mode: "print", onError: (error) => console.error(error.event, error.error) });
+```
+
+## 关键规则
+
+- **模型必须由你选并写进 `agent.state.model`**。`AgentSession` 的配置里没有 `model` 字段；模型是 `Agent` 状态的一部分。原因：请求由 `Agent` 发起，`AgentSession` 只读取当前状态。
+- **`getExtensions().runtime` 必须是 `createExtensionRuntime()` 的返回值**。`AgentSession` 构造时立即 `new ExtensionRunner(...)`，runner 会给 runtime 挂 `reportError` 等回调；缺了它构造就抛异常。
+- **手动构造不会产生 `model_change` / `thinking_level_change` 条目**。持久会话靠这两类条目恢复选择；需要恢复就自己 `sessionManager.appendModelChange(provider, id)` 和 `appendThinkingLevelChange(level)`。
+- **`initialActiveToolNames` 省略时的默认值是四个内置工具**，不是空集。服务端只要业务工具时显式传名字数组或 `[]`（测试 `a manual AgentSession with initialActiveToolNames omitted activates the four built-in tools and writes no model/thinking entries`、`manual assembly runs on exactly the components passed and writes no model/thinking entries`）。
+- **原生 provider 注册后的可用性刷新是异步的**。注册后立刻读 `hasConfiguredAuth` 可能还是旧快照；`await modelRuntime.refresh({ allowNetwork: false })` 后再依赖它（测试 `faux availability is asynchronous: not configured right after registration, configured once a refresh has run`、`a native Provider built with createProvider and the built-in completions adapter works`）。
+- **`dispose()` 不派发 `session_shutdown`**，手动组装也一样。长驻进程在 `dispose()` 前自己 `extensionRunner.emit(...)`。
+
+## 踩坑
+
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `TypeError: Cannot set properties of undefined (setting 'reportError')` | `getExtensions()` 返回的 `runtime` 是 `undefined` 或自制对象 | 用 `createExtensionRuntime()` 建一次，所有调用返回同一个 |
+| `prompt()` 抛 `No model selected` | `agent` 的 `initialState` 没给 `model` | 显式选模并写入 `initialState.model` |
+| `No API key found for "xxx"` | 该 provider 没有凭据，或原生 provider 的异步刷新还没落 | 配 key 后 `await modelRuntime.refresh({ allowNetwork: false })`，或改用 `modelRuntime.setRuntimeApiKey` |
+| 模型能看到四个内置工具，但你没打算开放 | `initialActiveToolNames` 省略了 | 传 `[]`，或列出白名单 |
+| 手动组装的会话恢复后模型变了 | 没写 `model_change` / `thinking_level_change` 条目 | 构造后补写这两个条目 |
+| 扩展的 `session_start` 没执行 | 没调用 `bindExtensions()` | 构造后立即 `await session.bindExtensions(...)` |
+| 自定义 loader 的 `getSkills()` 一直是空 | 你传的 loader 不会被 `createAgentSession` reload | 自己 `await loader.reload()`，或让 `reload()` 无副作用地就绪 |
+
+## 相关
+
+- 默认装配做了什么：[A01](A01-minimal-startup.md) ｜ 每个选项的完整表：[sdk_doc/01](../sdk_doc/01-create-agent-session.md)
+- 扩展为何需要 `bindExtensions`：[E02](E02-extension-basics.md)
+- 会话历史怎么自己存与恢复：[F01](F01-session-persistence.md)
+- 换 provider 而不是换 runtime：[H02](H02-custom-provider.md)

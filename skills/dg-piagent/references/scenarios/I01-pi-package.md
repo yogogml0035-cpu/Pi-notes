@@ -1,399 +1,115 @@
-# 场景：打包发布 Pi Package (I01)
+# I01 · 打包分发扩展与 Skill
 
-## 这是什么
+> 适用 1.8.0 ｜ 何时读：要把扩展 / skill / 提示词模板 / 主题作为包分发，或排查"包声明了却没加载 / 启动时偷偷装包" ｜ 核对来源：`docs/packages.md`、`dist/core/pi-manifest.d.ts`、`dist/core/package-manager.d.ts`、`dist/core/resource-loader.d.ts`、`src/core/package-manager.ts`、`validation/src/19-scenario-i.test.ts`
 
-**Pi Package** 是 pi-agent 扩展的**标准分发单元**。把零散的 extensions、skills、prompt templates、themes 打包到一个 npm 包或 git 仓库里，让别人通过 `pi install` 一键加载。
+## 目标与常见误区
 
-**不是什么**：
-- 不是「二进制压缩包」——它就是普通的 npm 包或 git 仓库，pi 直接读源码
-- 不是「subagent 任务包」——subagent 是运行时把任务委托给子 Agent（见 [I05](I05-subagent.md)），和打包分发无关
-- 不是「SDK 内联加载」——SDK 通过 `additionalExtensionPaths` 参数加载（见 [A06](A06-load-extensions.md)），不走 `pi install` 命令
+pi 包不是"把文件塞进 `~/.pi/agent`"，而是带清单的目录或 npm 包；解析与安装发生在 `DefaultResourceLoader.reload()`。`createAgentSession()` 在没传 `resourceLoader` 时会构造并 `reload()` 一个，传了自己的 loader 则不会——这就是"启动时联网装包"的来源。最常见的三个错误假设：扩展文件可以直接 `import` 任意第三方包而不声明依赖；SDK 会话不会联网装包；`pi install` 只是复制文件。三件事都相反。
 
-## 什么时候用 / 不用会怎样
+## 包是什么
 
-| 触发场景 | 用 Pi Package | 不用的话 |
-|---------|--------------|---------|
-| 跨项目复用自己的扩展 | `pi install` 一行加载 | 每个项目手动 cp 目录 |
-| 团队共享扩展 | 写入 `.pi/settings.json` 提交 git | 每个成员手动安装、版本漂移 |
-| 公开发布到社区 | 发 npm + tag `pi-package` 进画廊 | 用户找不到你 |
-| 单项目一次性扩展 | 直接用 `.pi/extensions/` 目录 | 打成 package 是过度工程 |
-
-**铁律**：如果你**只有一两个扩展且不打算分发**，直接放 `.pi/extensions/` 即可——pi 启动时自动发现（约定目录方式，见下文）。打成 package 是为了**复用、共享、版本管理**。
-
----
-
-## 涉及 SDK
-
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `package.json` 中的 `pi` 字段 | 声明包内的资源路径 | [sdk_doc/20-pi-package.md](../sdk_doc/20-pi-package.md) |
-| `pi install` / `pi remove` / `pi update` / `pi list` | CLI 管理已安装的包 | 同上 |
-| `pi config` | 启用/禁用已安装的资源（交互式选择） | 同上 |
-| `pi -e <source>`（即 `--extension`） | 临时加载到当前运行（不写入 settings，**但会下载到磁盘**） | 同上 |
-| `settings.json` 的 `packages` 字段 | 声明项目 / 用户级依赖 | 同上 |
-
-> 本文档覆盖**完整决策与命令矩阵**。类型签名（PackageManager 接口、ResolvedPaths 等）详见 sdk_doc/20。
-
----
-
-## 实现思路
-
-1. **写 `package.json`**：声明 `pi` 字段列出 extensions/skills/prompts/themes 的路径
-2. **声明 peerDependencies**：5 个 pi 核心包必须列在 `peerDependencies` 里，**不能打包进 tarball**
-3. **声明 bundledDependencies**：如果依赖其他 pi package，必须同时放 `dependencies` + `bundledDependencies`，并通过 `node_modules/` 路径引用其资源
-4. **选分发渠道**：npm（带版本锁定）、git（带 ref 锁定）、本地路径（不复制）
-5. **项目中加载**：在 `.pi/settings.json`（项目级，需项目 trust）或 `~/.pi/agent/settings.json`（用户级）的 `packages` 数组里声明
-
----
-
-## 核心：`package.json` 的 `pi` 字段
-
-### 完整示例
+包是普通目录或 npm 包。没有 `pi` 清单时，装载器按常规目录发现资源：`extensions/`、`skills/`、`prompts/`、`themes/`。需要把资源放在别处或做过滤时，在 `package.json` 写 `pi` 清单（字段定义在 `dist/core/pi-manifest.d.ts`）：
 
 ```json
 {
-  "name": "my-pi-extension",
-  "version": "1.0.0",
+  "name": "acme-pi-tools",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./extensions/*.ts"],
+    "extensions": ["./src/extension.ts"],
     "skills": ["./skills"],
-    "prompts": ["./prompts"],
-    "themes": ["./themes"],
-    "image": "https://example.com/screenshot.png",
-    "video": "https://example.com/demo.mp4"
-  },
+    "prompts": ["./prompts/*.md"],
+    "themes": ["./themes/*.json"],
+    "changelogPath": "./CHANGELOG.md"
+  }
+}
+```
+
+路径相对包根，数组接受 glob 与排除。**只要 `pi` 里出现任一资源字段，常规目录发现就整体让位给清单**：清单只写了 `extensions` 时，包里的 `skills/` 不会被发现（测试 `a pi manifest that declares only extensions suppresses conventional skill discovery`；实现见 `src/core/package-manager.ts` 的 `collectPackageResources`）。`keywords` 含 `pi-package` 才进入包市集；`pi.changelogPath` 指向更新后要展示的变更文件。
+
+## 来源与安装落点
+
+| 来源 | 例子 | 行为与落点 |
+|---|---|---|
+| 本地 | `./vendor/my-tools` | 不复制、不安装，直接按路径读；依赖由包作者自己准备 |
+| npm | `npm:@acme/pi-tools` | 缺失时安装到 `<agentDir>/npm/node_modules/<name>`；项目级装到 `<cwd>/.pi/npm/...` |
+| git | `git:github.com/acme/pi-tools@v1` | clone 到 `<agentDir>/git/...`；项目级装到 `<cwd>/.pi/git/...` |
+
+项目级声明只在项目被信任后读取，否则 `SettingsManager` 返回空的项目设置（据 `src/core/settings-manager.ts`）。本地路径拼错不会报错：`resolveLocalExtensionSource()` 找不到就静默返回，表现为"包声明了但没加载"（测试 `a missing local package source is skipped without an install warning`：缺失的本地源既不产生资源也不产生警告）。
+
+## reload() 时发生什么
+
+`DefaultResourceLoader` 构造自己的 `DefaultPackageManager`；`reload()` 依次：重新读设置 → `packageManager.resolve()` 收集全局与项目 `packages` → 对缺失的 npm/git 源现场安装 → 按清单/常规目录收集资源 → 用 jiti 加载扩展文件。`noExtensions: true` 会让包里与磁盘上的扩展都不加载，只保留 CLI 临时路径；想用包里的扩展就不要开它。注意它不阻止安装，见下文"自动安装对服务端的含义"。
+
+SDK 侧没有全局安装器，但导出了 `DefaultPackageManager`。用它时要传与装载器相同的 `cwd` / `agentDir` / `settingsManager`，否则装到另一个目录或写丢设置：
+
+```ts
+import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+
+async function installLocalPackage(cwd: string, agentDir: string, source: string): Promise<void> {
+  const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
+  const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
+  await manager.installAndPersist(source);
+  await manager.resolve();
+}
+
+void installLocalPackage;
+```
+
+`installAndPersist()` 在文件版设置上会写回 `settings.json`；`SettingsManager.inMemory()` 下只改内存。`pi install` 是 CLI 的入口，SDK 里对应的就是这组方法。
+
+## 扩展如何带第三方依赖
+
+扩展文件由 jiti 加载，pi 只把宿主包（`@earendil-works/pi-ai`、`pi-agent-core`、`pi-coding-agent`、`pi-tui`、`typebox`）映射到自己的副本；其他裸导入按扩展文件所在位置做普通 Node 解析。官方示例 `examples/extensions/with-deps/index.ts` 就依赖这一点：包目录里先 `npm install`，扩展再 `import ms from "ms"`。测试 `an extension inside a package resolves its own node_modules dependencies` 确认：临时包在 `node_modules/fixture-dep` 放一个依赖，清单指向的扩展 `import` 它后能注册出可用工具。
+
+分发时把运行时依赖放 `dependencies`（`devDependencies` 不会被装），宿主提供的包放 `peerDependencies` 且范围写 `"*"`：
+
+```json
+{
+  "name": "acme-pi-extension",
+  "type": "module",
+  "pi": { "extensions": ["./index.ts"] },
+  "dependencies": { "ms": "^2.1.3" },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
     "typebox": "*"
-  },
-  "dependencies": {
-    "axios": "^1.0.0"
   }
 }
 ```
 
-### 字段说明
-
-| 字段 | 类型 | 含义 |
-|------|------|------|
-| `name` | string | npm 包名（npm 分发时必填，本地/git 可省略） |
-| `version` | string | 语义化版本（npm 分发必填） |
-| `keywords` | string[] | **必须包含 `"pi-package"`** 才能进 pi.dev 包画廊 |
-| `pi.extensions` | string[] | 扩展文件路径，相对包根，支持 glob 和 `!排除` |
-| `pi.skills` | string[] | skill 目录（递归找 `SKILL.md`） |
-| `pi.prompts` | string[] | prompt 模板 `.md` 文件 |
-| `pi.themes` | string[] | 主题 `.json` 文件 |
-| `pi.image` | string | **画廊端元数据**，画廊预览图（PNG / JPEG / GIF / WebP）。运行时 `PiManifest` 接口不读取此字段 |
-| `pi.video` | string | **画廊端元数据**，画廊预览视频（仅 MP4，桌面端 hover 自动播放；与 image 同时设时 video 优先）。运行时 `PiManifest` 接口不读取此字段 |
-
-**路径相对包根目录解析**。glob 支持 `*`/`?`/`!`/`+`/`-`（filter 语义见下文「PackageSource 对象形式」）。
-
-### 约定目录方式（自动发现）
-
-如果**没有 `pi` manifest**，pi 启动时从包根的约定目录自动发现资源：
-
-| 目录 | 加载规则 |
-|------|---------|
-| `extensions/` | 加载所有 `.ts` 和 `.js` 文件；如果子目录含 `package.json`（带 `pi.extensions`）或 `index.ts`/`index.js`，该子目录被识别为单独的扩展入口 |
-| `skills/` | 递归查找含 `SKILL.md` 的文件夹 + 顶层 `.md` 文件 |
-| `prompts/` | 加载所有 `.md` 文件 |
-| `themes/` | 加载所有 `.json` 文件 |
-
-约定方式是**渐进式起步**的捷径——扩展多了再升级到 `pi` manifest。
-
-### peerDependencies：5 个核心包不要打包
-
-以下包是 pi 内置的，扩展应通过 `peerDependencies` 引用（`"*"` 范围），**不要打包进自己的 tarball**：
-
-- `@earendil-works/pi-ai`
-- `@earendil-works/pi-agent-core`
-- `@earendil-works/pi-coding-agent`
-- `@earendil-works/pi-tui`
-- `typebox`
-
-证据：`docs/packages.md`。打成 tarball 会导致模块重复加载、版本冲突。
-
-### bundledDependencies：打包其他 pi package
-
-依赖其他 pi package 时，**必须同时声明在 `dependencies` 和 `bundledDependencies`**，并通过 `node_modules/` 路径引用其资源：
-
-```json
-{
-  "dependencies": {
-    "other-pi-pkg": "^1.0.0"
-  },
-  "bundledDependencies": ["other-pi-pkg"],
-  "pi": {
-    "extensions": [
-      "extensions",
-      "node_modules/other-pi-pkg/extensions"
-    ],
-    "skills": [
-      "skills",
-      "node_modules/other-pi-pkg/skills"
-    ]
-  }
-}
-```
-
-原因：pi 用独立的 module root 加载每个 package，bundledDependencies 保证依赖包**和你的包一起进 tarball**，不会因为 npm 解析失败而缺失资源。
-
----
-
-## 三种 source 类型对比
-
-`pi install` 和 `settings.json.packages` 都接受三种 source：
-
-| 类型 | 格式 | 身份去重 | 版本锁定 | 安装位置（user scope） |
-|------|------|---------|---------|----------------------|
-| **npm** | `npm:@scope/pkg@1.2.3` 或 `npm:pkg` | 包名 | 精确版本号被 pin，range 不 pin | `~/.pi/agent/npm/node_modules/<pkg>/` |
-| **git** | `git:host/path@ref` / `git:git@host:path@ref` / `https://...` / `ssh://...` | host/path（**忽略 ref**） | ref 是 pin（branch/tag/commit） | `~/.pi/agent/git/<host>/<path>/` |
-| **local** | `/abs/path` / `./rel/path` | 解析后的绝对路径 | 无（直接引用，不复制） | 原路径 |
-
-**项目级安装到 `.pi/npm/` / `.pi/git/`**。
-
-### npm source
-
-```bash
-pi install npm:@foo/bar@1.2.3   # 精确版本，pi update 跳过
-pi install npm:@foo/bar          # 不 pin，pi update 会查最新
-pi install npm:bar               # 无 scope 也可以
-```
-
-`npm install <spec> --prefix <installRoot> --legacy-peer-deps` 直接安装到目标目录（npm 内部处理下载和解压，pi 不显式调用 `npm pack`）。不同包管理器有适配：bun 用 `--omit=peer`，pnpm 用 `--config.auto-install-peers=false`，npm 用 `--legacy-peer-deps`。
-
-### git source（**两种格式分清楚**）
-
-```bash
-# 短格式：必须有 git: 前缀
-pi install git:github.com/user/repo@v1           # HTTPS 短
-pi install git:git@github.com:user/repo@v1       # SSH 短（scp-like）
-
-# 完整 URL：不需要 git: 前缀（必须是协议 URL）
-pi install https://github.com/user/repo@v1
-pi install ssh://git@github.com/user/repo@v1
-pi install git://github.com/user/repo@v1
-```
-
-证据：`utils/git.ts`——没有 `git:` 前缀时**只接受协议 URL**（`https?://`、`ssh://`、`git://`）；有 `git:` 前缀时接受所有简写（包括 `github.com/user/repo`、`git@host:path`）。
-
-**SSH 短格式 `git@github.com:user/repo` 必须配 `git:` 前缀**——不写前缀会被当成 local 路径。
-
-### local source
-
-```bash
-pi install /absolute/path/to/package
-pi install ./relative/path/to/package
-```
-
-- 相对路径根据 settings 文件所在目录解析（`~/.pi/agent/` 或项目 `.pi/`）
-- 指向文件：按单扩展加载
-- 指向目录：按包规则加载（先看 `package.json` 的 `pi` 字段，否则用约定目录）
-
-### Git ref 锁定行为（关键陷阱）
-
-`git:host/repo@v1` 中的 `v1` 是**锁定 ref**：
-
-```bash
-# 已 pin 到 v1.0.0
-pi install git:github.com/me/repo@v1.0.0
-
-# 这不会移动 ref，只确保 checkout 与配置一致
-pi update --extensions
-
-# 要切到新 ref，必须重新 install（会改 settings）
-pi install git:github.com/me/repo@v2.0.0
-```
-
-更新 checkout 时 pi 会 `git reset --hard` + `git clean -fdx`，然后如有 `package.json` 则 `npm install`。**本地修改会被清掉**（`-fdx` 连被 gitignore 的文件一起删）。
-
-**无 ref 的 git source**：如果安装时没指定 ref（如 `pi install git:github.com/user/repo`），`pi update --extensions` 时 pi 会 fetch upstream 默认分支并 reset 到最新 HEAD（`getLocalGitUpdateTarget` 处理无 ref 情况）。这与 pinned git（带 ref）行为不同——pinned git 只 reset 到配置的 ref，不跟随 upstream。
-
----
-
-## CLI 命令矩阵
-
-```bash
-# 安装
-pi install npm:@foo/bar@1.0.0
-pi install git:github.com/user/repo
-pi install ./local/path
-pi install -l npm:@foo/bar           # 写到项目 .pi/settings.json（需项目 trust）
-
-# 临时加载（-e 是 --extension 短形式）
-pi -e npm:@foo/bar                   # 加载到当前运行，不写 settings
-pi -e git:github.com/user/repo       # 同上
-# ⚠️ -e 仍然会下载到临时目录 ~/.pi/agent/tmp/extensions/（temporary scope），只是不写 settings
-
-# 移除
-pi remove npm:@foo/bar               # 别名：pi uninstall
-pi remove -l npm:@foo/bar            # 从项目设置移除
-
-# 列表
-pi list                              # 显示 user + project 已配置的包
-
-# 启用/禁用资源（交互式 TUI）
-pi config
-
-# 更新（5 种粒度）
-pi update                            # 默认 = --self，只更新 pi 本身
-pi update --self                     # 同上
-pi update --self --force             # 强制重装 pi（即使最新）
-pi update --extensions               # 更新所有 package（pinned npm 跳过，pinned git 协调到配置 ref）
-pi update --all                      # 更新 pi + packages
-pi update npm:@foo/bar               # 更新单个 package（pinned npm 跳过）
-pi update --extension npm:@foo/bar   # 同上
-pi update --models                   # 仅刷新 model catalog（不涉及 package）
-
-# 禁用扩展加载
-pi -ne                               # 即 --no-extensions，禁用所有扩展发现（-e 显式指定的仍生效）
-```
-
-**`-l` 需要 project trust**：未 trust 的项目写 `.pi/settings.json` 会报错 `Project is not trusted. Use --approve to modify local package config.`。可用 `--approve` 一次性覆盖，或预先 `pi config` trust。
-
-**`pi update <pinned pkg>` 不会切版本**：pinned npm（精确版本号）会被跳过；pinned git（带 ref）**不会被跳过**——pi 会 fetch 配置的 ref 并 `git reset --hard` 到该 ref（确保 checkout 与配置一致），但**不会移动到更新的 ref**。换版本 / 换 ref 必须重 `pi install`。证据：`updateConfiguredSources`（package-manager.ts，npm 仅 `!pinned` 入列，git 无条件入列）。
-
-### CLI 的环境变量
-
-| 变量 | 作用 |
-|------|------|
-| `PI_OFFLINE=1` | 禁用网络检查，全部用本地缓存 |
-| `GIT_TERMINAL_PROMPT=0` | 禁用 git 凭据提示（CI 必备） |
-| `GIT_SSH_COMMAND` | 自定义 SSH 命令（如 `ssh -o BatchMode=yes -o ConnectTimeout=5`）。注意：这是 **git 原生环境变量**，pi 不显式设置——但 git 继承自进程环境，所以在 shell 中 `export` 即生效 |
-
-`npmCommand` 字段（写在 `settings.json` 里）可指定 npm 包装器：
-
-```json
-{
-  "npmCommand": ["mise", "exec", "node@20", "--", "npm"]
-}
-```
-
----
-
-## settings.json 的 `packages` 字段
-
-```jsonc
-// ~/.pi/agent/settings.json 或 .pi/settings.json
-{
-  "packages": [
-    // 字符串形式：加载该 package 全部资源
-    "npm:my-pi-extension",
-
-    // 对象形式：精细控制加载哪些资源
-    {
-      "source": "npm:another-pkg",
-      "extensions": ["extensions/*.ts", "!extensions/legacy.ts"],
-      "skills": [],
-      "prompts": ["prompts/review.md"],
-      "themes": ["+themes/legacy.json"]
-    }
-  ]
-}
-```
-
-### PackageSource 对象形式字段表
-
-| 字段 | 类型 | 含义 |
-|------|------|------|
-| `source` | string | **必填**。npm/git/local source 字符串 |
-| `extensions` | string[] \| undefined | 扩展过滤器（省略 = 加载全部） |
-| `skills` | string[] \| undefined | skill 过滤器（省略 = 加载全部） |
-| `prompts` | string[] \| undefined | prompt 过滤器（省略 = 加载全部） |
-| `themes` | string[] \| undefined | theme 过滤器（省略 = 加载全部） |
-
-### Filter pattern 语义
-
-| 写法 | 含义 |
-|------|------|
-| 省略 key | **加载该类型所有资源**（manifest 允许的全部） |
-| `[]` | **跳过该类型所有资源**（注意与「省略」相反！） |
-| `pattern`（含 `*`/`?`） | glob 匹配 |
-| `!pattern` | 排除匹配项 |
-| `+path` | 强制包含精确路径（绕过 manifest 的排除） |
-| `-path` | 强制排除精确路径 |
-
-**过滤器在 manifest 基础上叠加，只缩小范围**（不能放大到 manifest 没声明的资源）。
-
-### Scope 去重规则
-
-同一个包可能同时出现在 user 和 project settings 中：
-
-| source 类型 | 身份 key | 冲突时谁赢 |
-|------------|---------|-----------|
-| npm | `npm:<name>`（不含版本） | **project 胜** |
-| git | `git:<host>/<path>`（**忽略 ref**） | **project 胜** |
-| local | 解析后的绝对路径 | **project 胜** |
-
-证据：`getPackageIdentity`（package-manager.ts，身份去重）+ `dedupePackages`（package-manager.ts，project 覆盖 user）。
-
-### `autoload: false`：增量而非覆盖
-
-project 条目默认完全覆盖同身份的 user 条目。但如果 project 条目写成 `{ source, autoload: false }`，它就不再是「覆盖」而是「增量」——两者都保留，project 条目作为 user 条目之上的过滤器叠加。源码：`dedupePackages`（package-manager.ts，`autoload === false` 时保留两份）+ `findAutoloadDeltaBase`（package-manager.ts）。
-
-```jsonc
-// ~/.pi/agent/settings.json（全局：加载全部资源）
-{ "packages": ["npm:my-pi-extension"] }
-
-// .pi/settings.json（项目级：只加载部分资源，不全量覆盖）
-{
-  "packages": [
-    { "source": "npm:my-pi-extension", "autoload": false, "extensions": ["extensions/*.ts"] }
-  ]
-}
-// → 最终加载 user 条目的全部 + project 条目过滤后的 extensions（增量叠加）
-```
-
-这适合团队共享场景：全局条目加载完整扩展，项目条目用 `autoload: false` + filter 只启用部分资源。
-
----
-
-## 安全警告（**必读**）
-
-> Pi packages 以**完整系统权限**运行。Extension 可以执行任意代码，skill 可以引导模型执行任意操作（包括运行可执行文件）。
->
-> **安装第三方 package 前必须审查源码**。`pi install npm:@stranger/awesome-ext` 等价于 `npm install` + 让陌生人代码接管你的 Agent。
-
-证据：`docs/packages.md`。
-
----
-
-## I01 vs A06：CLI 路径 vs SDK 路径
-
-| 维度 | I01（本文档） | [A06](A06-load-extensions.md) |
-|------|--------------|------------------------------|
-| 入口 | `pi install` CLI 命令 | SDK API `additionalExtensionPaths` 参数 |
-| 写哪里 | `~/.pi/agent/settings.json` 或 `.pi/settings.json` | 不写 settings，运行时传参 |
-| 何时用 | 长期复用 / 团队共享 / 公开发布 | 一次性试用 / 程序化动态加载 / 测试 |
-| 临时模式 | `pi -e` 短形式（仍下载到磁盘，只是不写配置） | 直接 API 调用 |
-| 共同点 | 都走 `resolveExtensionSources` + 支持 npm/git/local 三种 source | 同上 |
-
-**简单选择**：终端用户场景 → I01；SDK 集成场景 → A06。
-
----
-
-## 变体与延伸
-
-- **分发扩展到团队 / 社区** → [I02](I02-distribute-extension.md)
-- **扩展引用第三方 npm 依赖**（axios、lodash 等）→ [I03](I03-extension-deps.md)
-- **在沙箱里跑不可信扩展** → [I04](I04-sandbox.md)
-- **SDK 内联加载**（不走 CLI）→ [A06](A06-load-extensions.md)
-- **Subagent 进程级委托**（与打包分发无关，但容易混淆）→ [I05](I05-subagent.md)
-
----
-
-## 常见误期待与陷阱
-
-1. **「`pi update <pkg>` 能升级 pinned 包」**——部分错。pinned npm（精确版本号）会被跳过；pinned git（带 ref）**不会被跳过**——pi 会 fetch + reset 到配置的 ref（协调 checkout），但不会移动到更新的 ref。要真正换版本/换 ref 必须重 `pi install`。
-2. **「`pi -e <source>` 不下载」**——错。`-e`（`--extension`）只是不写 settings，**仍然会 `npm install` / `git clone` 到磁盘**——下载到临时目录 `~/.pi/agent/tmp/extensions/`（temporary scope）。要真正不下载只能用 local 路径。
-3. **「`skills: []` 等于加载全部 skill」**——错。`[]` 是「跳过全部」，省略 key 才是「加载全部」。
-4. **「`git@github.com:user/repo` 不写 `git:` 前缀也行」**——错。无前缀只接受协议 URL（`https://`/`ssh://`/`git://`）。scp-like 短格式必须 `git:` 前缀。
-5. **「pi 核心包应该 `dependencies`」**——错。`pi-ai`/`pi-agent-core`/`pi-coding-agent`/`pi-tui`/`typebox` 必须 `peerDependencies` + `"*"`，否则 tarball 重复打包、模块实例分裂。
-6. **「`pi install -l` 默认能写项目配置」**——错。需要项目已 trust，否则报错。用 `--approve` 覆盖或先 `pi config` trust。
-7. **「同时装在 user 和 project 会出现两份」**——错。project 胜出，user 那条被去重忽略（按身份 key，不按 ref）。
-8. **「git ref 会自动跟随 upstream 更新」**——错。ref 是 pin，`pi update --extensions` 只 `git reset` 到**配置的 ref**，不会移动到新 tag。要切 ref 必须重 install。
-9. **「`keywords: ["pi-package"]` 是 pi 校验的」**——半错。pi 不强制校验，但 pi.dev 包画廊用这个 keyword 发现包——不发 npm 只本地用可以不写。
+把宿主包写进 `dependencies` 会在装好的副本里再带一份 pi，绕过扩展加载器的模块映射，产生两份注册表与初始化状态；装载器检测到这种清单会给出警告（据 `src/core/resource-loader.ts`）。扩展文件的入口契约是**默认导出一个工厂函数**；导出数组或 `{ factory }` 会被判为 "does not export a valid factory function"。
+
+## 自动安装对服务端的含义
+
+- `reload()` 会为设置里缺失的 npm/git 包执行安装器，`PI_OFFLINE` 为 `1`/`true`/`yes` 时跳过并尽量用缓存。测试 `reload() attempts to install a missing npm package declared in settings` 用假的 `npmCommand` 证明：只在内存设置里声明一个缺失的 npm 包，`reload()` 就会 spawn 安装命令。
+- **五个发现开关（`noExtensions` / `noSkills` / `noPromptTemplates` / `noThemes` / `noContextFiles`）不阻止安装。** 它们只决定装完之后收不收集资源；安装发生在那之前。全部设为 `true` 时 `reload()` 仍会执行安装命令（测试 `the five discovery switches do not stop reload() from running the installer for packages declared in settings`）。要不上网，用 `PI_OFFLINE=1`，或保证该运行时读到的设置里没有 `packages`。
+- npm 安装参数里没有 `--ignore-scripts`（据 `src/core/package-manager.ts` 的 `getNpmInstallArgs`），所以包的 `postinstall` 等生命周期脚本会以宿主权限执行。自动安装等于"启动时拉取并执行第三方代码"，生产环境应预装并锁定版本，或显式离线。
+- 单个包装失败不会中断启动：资源被跳过，失败信息进 `loader.getExtensions().warnings`。测试 `reload() attempts to install a missing npm package declared in settings` 确认警告文本含 `failed to install`。
+- 每个被安装的包有独立模块根；不要假设两个包共享同一个依赖实例。需要跨包复用的只有宿主包，走 `peerDependencies`。
+
+## 关键规则
+
+- **本地包不被复制**：改包目录即改行为，适合内网分发，但依赖树要随包一起提供。
+- **清单资源字段是排他的**：写了 `pi.extensions` 就要把 `skills` / `prompts` / `themes` 也写全，否则常规目录里的会被丢掉。
+- **同一包按身份去重**：npm 按包名、git 按仓库 URL、本地按解析后的绝对路径；项目声明覆盖全局，`autoload: false` 时项目声明变成对全局的过滤增量（据 `docs/packages.md`）。
+- **服务端不要依赖默认安装根**：默认 `<agentDir>` 是 `~/.pi/agent`，安装与缓存都会落到运行用户的 home；显式传 `agentDir` 到临时目录或只读预置目录。
+
+## 踩坑
+
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 扩展报 `Cannot find package 'ms'` | 依赖没写进 `dependencies`，或本地包没执行 `npm install` | 补齐依赖并安装；本地包由作者准备 `node_modules` |
+| 启动变慢且联网（设了 `onPackageProgress` 可看到 `Installing ...`） | `reload()` 在装设置里声明的包 | 预装后设 `PI_OFFLINE=1`，或去掉运行期安装 |
+| 五个 `no*` 开关全开，启动时仍在装包 | 这些开关只管资源收集，不管安装 | 不向设置写 `packages`，或设 `PI_OFFLINE=1` |
+| 装好的包与宿主出现两份 `pi-ai`、工具注册丢失 | 宿主包写进了 `dependencies` | 移到 `peerDependencies`，范围 `"*"` |
+| 包里有 `skills/` 但 skill 没加载 | 清单只声明了 `extensions`，常规发现被清单取代 | 在 `pi.skills` 里显式声明 |
+| 本地包路径写错却毫无报错 | 本地源缺失时静默跳过 | 启动后检查工具列表；本地源缺失不会产生警告 |
+| 扩展文件导出数组或对象后不生效 | 加载器只接受默认导出的函数 | 改成 `export default function (pi) {...}` |
+| `pi install` 后项目里仍不加载 | 声明写进了项目设置但项目未受信任 | 改用全局设置，或先处理项目信任，见 [B04](B04-project-trust.md) |
+
+## 相关
+
+- 扩展文件的发现与装载：[A06](A06-load-extensions.md) ｜ 扩展写法：[E02](E02-extension-basics.md)
+- 项目信任与项目级包：[B04](B04-project-trust.md) ｜ 资源加载器选项：[sdk_doc/08](../sdk_doc/08-resource-loader.md)
+- 不可信包的执行边界：[I04](I04-sandbox.md)

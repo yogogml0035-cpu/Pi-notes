@@ -1,481 +1,187 @@
-# 场景：用 Faux Provider 做测试 (H03)
+# H03 · 不花 token 做测试
 
-## 这是什么 / 不是什么
+> 适用 1.8.0 ｜ 何时读：想离线跑通会话、检查模型实际收到的提示词与工具、验证工具调用或中止行为，又不想调用真实模型 ｜ 核对来源：`pi-ai/dist/providers/faux.d.ts`、`pi-ai/dist/providers/faux.js`、`pi-ai/dist/utils/transcript.d.ts`、`pi-ai/dist/index.d.ts`、`dist/core/model-runtime.d.ts`、`validation/src/kit.ts`、`validation/src/18-scenario-h2.test.ts`、`validation/src/01-session.test.ts`、`validation/src/27-storage-compaction.test.ts`
 
-**是**：通过 `registerFauxProvider()` 注册一个**完全本地、无网络**的模拟 AI Provider，按预设响应序列回答请求。用于在不调真实 LLM 的前提下，测试扩展逻辑、工具调用流程、Agent Loop 行为、错误恢复、流式处理、token 估算等。
+## 目标与常见误区
 
-**不是**：
-- **不是真发请求**：所有响应来自本地队列，不会创建 TCP 连接，`baseUrl` 是字面 `http://localhost:0`（faux）。要测真实 HTTP 行为请用 [H02](H02-custom-provider.md) 接代理网关。
-- **不是 Mock 整个 AgentSession**：Faux 只替换"模型调用"那一层（`stream` / `streamSimple`），不改 Agent loop、不改工具执行、不改 session 状态机。要完全替换用 [H01](H01-full-control.md)。
-- **不是改默认 model**：`faux.getModel()` 拿到的是 Faux Model 实例，要把它传给 `createAgentSession({ model })` 才生效（见下方"最大陷阱"——光传 model 还不够）。
-- **不是 auth 管理**：`fauxProvider()`（非 compat 路径，faux）的 auth resolve 永远返回 `{ auth: {} }`；但本文档通篇用的 compat `registerFauxProvider`（compat）**不走** auth resolve——它直接 `registerApiProvider`。不管哪条注册路径，Agent 的 streamFn 仍然会查 ModelRuntime，**必须**给 ModelRuntime 也配上（见最大陷阱节）。
+`fauxProvider()` 不是一个只在 SDK 外面打桩的假函数，它是**真正的 `Provider`**：注册进 `ModelRuntime` 后，会话走与真实模型相同的选模、请求、流式事件、工具调用和错误路径。不同的只有网络与计费。
 
-## 什么时候用 / 不用会怎样
+最容易带错的四个假设：
 
-| 触发场景 | 用 H03 | 不用会怎样 |
-|---------|--------|-----------|
-| 写扩展拦截 `before_provider_request` / `after_provider_response` | 必用 Faux | 真发请求烧钱、响应不稳定 |
-| 测试工具调用流程（多轮 toolCall → toolResult） | Faux + `fauxToolCall` | 难复现特定 LLM 响应序列 |
-| 测试错误恢复（断网、429、500、abort） | Faux + `stopReason: "error"` 或 factory throw | 错误时机不可控 |
-| 测试流式 UI（thinking、text、toolcall delta） | Faux 配 `tokensPerSecond` | 真 LLM 流式时序不稳定 |
-| 测试 prompt cache 行为 | Faux 内置 promptCache per sessionId（faux） | 真 LLM cache 行为昂贵且难复现 |
-| 测试多模型分支（reasoning on/off、不同 contextWindow） | Faux + `models: [...]` | 要给每个模型分别配真 API key |
-| 想测真实 SDK 错误处理（重试、超时） | **不要用 Faux**，去 [H02](H02-custom-provider.md) 配代理网关 | Faux 走的是本地 stream，不会触发 HTTP 错误 |
+- **以为注册后立刻就能被自动选中**。注册 provider 会触发一次异步的可用性检查，`createAgentSession()` 的自动选模在它完成前读取快照，所以刚注册就创建会话会落到占位模型上；`await modelRuntime.refresh({ allowNetwork: false })` 之后再创建则可以自动选中（测试 `createAgentSession right after registering the faux provider cannot select it automatically`、`once the availability refresh has completed, automatic selection finds the faux model`）。测试总是显式传 `model: faux.getModel()`。
+- **以为回复队列可以反复用**。每个模型请求消费一条回复——包括自动 / 手动压缩摘要与分支摘要这些内部请求；队列空了再请求，得到的是一条 `stopReason: "error"`、`errorMessage` 为 `No more faux responses queued` 的 assistant 消息，`prompt()` 照常 resolve（测试 `an exhausted faux queue yields a model error message instead of throwing`、`an auto-compaction summary consumes a response from the same faux queue as the conversation`、`a branch summary consumes a response from the same faux queue as the conversation`、`a manual compact() consumes responses from the same faux queue as the conversation`）。测试大量历史、小 `contextWindow` 或大工具结果时，先给压缩 / 分支摘要补足响应，或关掉自动压缩，否则原本排给对话的回复会被摘要请求拿走。
+- **以为 faux 会校验 provider 协议**。它把脚本化的 assistant 消息直接送进流，不发 HTTP、不解析 SSE，也不在 wire 上校验工具参数 schema（本地 agent 循环仍会按工具定义校验参数）。兼容端点的问题只能靠本地 HTTP 服务测（见 [H02](H02-custom-provider.md)）。
+- **以为 usage 是真实值**。faux 用字符数估算 token，`cost` 恒为 0（测试 `faux derives output tokens from the character count and reports zero cost`）。断言成本请用真实 provider 的录制回放或账单，不要用 faux。
 
-## 涉及 SDK
+现成的参考实现在 [kit.ts](../../validation/src/kit.ts)：它把临时 agentDir、faux、内存设置、关闭自动发现、创建会话与绑定扩展都封装好了。下面是可以独立运行的等价最小版。
 
-| 能力 | 用途 | 详细文档 |
-|------|------|---------|
-| `registerFauxProvider(options?)` | 注册 Faux Provider，返回带 `state`/`setResponses`/`getModel`/`unregister` 的 handle | 本场景 + 源码 `packages/ai/src/compat` |
-| `fauxAssistantMessage(content, options?)` | 构造一个完整的 `AssistantMessage`（含 usage / stopReason / errorMessage / responseId / timestamp） | 本场景 + 源码 `packages/ai/src/providers/faux` |
-| `fauxToolCall(name, args, options?)` | 构造一个 `ToolCall` content block，`id` 默认 `tool:<ts>:<rand>` | 源码 `packages/ai/src/providers/faux` |
-| `fauxText(text)` / `fauxThinking(text)` | 构造 `TextContent` / `ThinkingContent` block | 源码 `packages/ai/src/providers/faux` |
-| `faux.setResponses([...])` | **替换**待消费响应队列 | 本场景 |
-| `faux.appendResponses([...])` | **追加**到现有队列末尾 | 本场景 |
-| `faux.getPendingResponseCount()` | 查队列剩余数量（断言"已消费完"用） | 源码 `packages/ai/src/providers/faux` |
-| `faux.state.callCount` | 读已调用次数（累加，不会因 setResponses 重置） | 源码 `packages/ai/src/providers/faux` |
-| `faux.unregister()` | 从 api-registry 删除 Faux（**不**清理 ModelRuntime，见陷阱 #2） | 源码 `packages/ai/src/compat`（`unregisterApiProviders`）/ `172-174`（`unregister` 方法） |
-
-> ⚠️ **不要用 `createAgentSessionServices`**：该工厂（`agent-session-services`）强制内部 `DefaultResourceLoader`，且其内部 ModelRuntime 没配 faux provider，会让 faux 调用失败。本场景必须用 `createAgentSession` 并显式传 `modelRuntime`（见最大陷阱节）。
-
-## ⚠️ 最大陷阱：光传 `model: faux.getModel()` 不够，ModelRuntime 也要配
-
-**事实**：`createAgentSession` 创建的 Agent 在调 LLM 时走 `streamFn`，而 streamFn 第一步就是向 `modelRuntime` 请求认证：
+## 最小可跑测试
 
 ```ts
-// model-runtime.ts: prepareRequest() 内部（streamFn → modelRuntime.streamSimple → prepareRequest）
-const resolution = await this.getAuth(model, { apiKey, env, signal });
-if (!resolution) {
-  throw new ModelsError("auth", `Provider is not configured: ${model.provider}`);
-}
-```
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fauxAssistantMessage, fauxProvider, getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-如果你只写 `createAgentSession({ model: faux.getModel() })`——默认 `ModelRuntime.create()` 里**没有** faux provider 的配置，`getAuth` 返回 `undefined`，agent 第一次 prompt 就抛 `Provider is not configured: faux`（`ModelsError`，auth 类，model-runtime）错误。
+test("a faux run records the request and answers", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-faux-"));
+  const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
+  const faux = fauxProvider();
+  modelRuntime.registerNativeProvider(faux.provider);
 
-**证据**：`packages/coding-agent/src/core/sdk.ts`（streamFn 内部委托 modelRuntime）、`packages/coding-agent/src/core/model-registry`（兼容层 `getApiKeyAndHeaders` 委托 `runtime.getAuth`）。对照 `packages/coding-agent/test/suite/harness` 的真实用法——它显式做了 4 步配置才让 faux 跑起来。
+  const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: agentDir,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await resourceLoader.reload();
 
-> **注意 harness 与 createAgentSession 的 streamFn 路径差异**：harness（`test/suite/harness.ts`）的 `streamFn` 直接用 compat 的 `streamSimple`，走 api-registry，**绕过** ModelRuntime 的 `prepareRequest` / `getAuth`——所以 harness 不需要配 ModelRuntime 的 auth。而 `createAgentSession` 的 streamFn 走 `modelRuntime.streamSimple` → `prepareRequest` → `getAuth`，有 auth 校验。harness 虽然也传了 `modelRuntime: getModelRuntime(modelRegistry)`，但那只是给 AgentSession 做 model 解析用，streamFn 路径完全不同。
+  const { session } = await createAgentSession({
+    cwd: agentDir,
+    agentDir,
+    modelRuntime,
+    model: faux.getModel(),
+    resourceLoader,
+    tools: [],
+    sessionManager: SessionManager.inMemory(agentDir),
+    settingsManager,
+  });
+  await session.bindExtensions({ mode: "print" });
 
-**正确做法**（最小可用模板，用 `ModelRuntime.create`）：
+  const seen = { system: "", tools: [] as string[], roles: [] as string[] };
+  faux.setResponses([
+    (context) => {
+      seen.system = getCurrentSystemPrompt(context.messages);
+      seen.tools = getCurrentTools(context.messages).map((tool) => tool.name);
+      seen.roles = context.messages.map((message) => message.role);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
 
-```ts
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
-import { fauxAssistantMessage, fauxToolCall, fauxText } from "@earendil-works/pi-ai/providers/faux";
-import {
-  ModelRuntime,
-  SessionManager,
-  createAgentSession,
-} from "@earendil-works/pi-coding-agent";
-
-// 1. 注册 Faux Provider
-const faux = registerFauxProvider({ tokensPerSecond: 100 });
-
-// 2. ★ 关键：给 ModelRuntime 配上 faux provider 的 auth + 模型列表
-//    不再有 AuthStorage.create() / ModelRegistry.create() 静态工厂
-//    方案 A：直接用 ModelRuntime.create() 然后调 registerProvider
-const modelRuntime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
-
-//    给 credentials 注入 faux 的 runtime key（通过 session 暴露的兼容 modelRegistry）
-//    或在创建 ModelRuntime 时传 credentials 自定义 CredentialStore
-modelRuntime.registerProvider(faux.models[0].provider, {
-  baseUrl: faux.models[0].baseUrl,      // http://localhost:0
-  apiKey: "faux-key",
-  api: faux.api,                         // "faux" 或随机 id
-  models: faux.models.map((m) => ({
-    id: m.id,
-    name: m.name,
-    api: m.api,
-    reasoning: m.reasoning,
-    input: m.input,
-    cost: m.cost,
-    contextWindow: m.contextWindow,
-    maxTokens: m.maxTokens,
-    baseUrl: m.baseUrl,
-  })),
-});
-
-// 3. 预设响应序列
-faux.setResponses([
-  fauxAssistantMessage("Hello! I'm a mock assistant."),
-  fauxAssistantMessage([
-    fauxText("Let me check that for you."),
-    fauxToolCall("read", { file_path: "/src/config.ts" }),
-  ], { stopReason: "toolUse" }),
-]);
-
-// 4. 创建 session 时同时传 model + modelRuntime
-const { session } = await createAgentSession({
-  model: faux.getModel(),
-  sessionManager: SessionManager.inMemory(),
-  modelRuntime,                          // ★ 不能漏（取代 modelRegistry）
-  tools: ["read"],
-});
-
-try {
-  await session.prompt("hi");
-  await session.prompt("check config");
-} finally {
+  await session.prompt("hello");
+  assert.equal(session.getLastAssistantText(), "ok");
+  assert.ok(seen.system.length > 0);
+  assert.deepEqual(seen.roles, ["system", "user"]);
+  assert.deepEqual(seen.tools, []);
+  // The minimal test has no extensions; keep the shutdown-before-dispose rule anyway.
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   session.dispose();
-  faux.unregister();
-}
-```
-
-> **测试场景的简化方案**：coding-agent 内部测试 harness 用 `createInMemoryModelRegistry(authStorage)` + `getModelRuntime(registry)` 组合构造。第三方测试代码可以直接 `ModelRuntime.create({ modelsPath: null, allowModelNetwork: false })` 然后用 `registerProvider` 注入 faux 配置。
-
-**简化的替代方案**：如果你只关心 stream 层（不走 AgentSession），可以直接用 compat 的 `complete()` / `stream()`：
-
-```ts
-import { complete, registerFauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai/compat";
-
-const faux = registerFauxProvider();
-faux.setResponses([fauxAssistantMessage("hi")]);
-
-const response = await complete(faux.getModel(), {
-  messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
 });
-// response.content === [{ type: "text", text: "hi" }]
-faux.unregister();
 ```
 
-这种方式不需要配 ModelRegistry——`complete` 直接走 api-registry，不经过 AgentSession 的 auth 校验。
+`context.messages` 是 `TranscriptContext.messages`：首条系统消息已把提示词分节与工具声明折进去。`getCurrentSystemPrompt` 回放这些系统消息得到最终提示词，`getCurrentTools` 回放工具增删得到当次请求声明的工具（两者都从 `@earendil-works/pi-ai` 主入口导出）。
 
-## 核心代码：多轮 AgentSession 测试
+## 句柄与选项
+
+`FauxProviderHandle` 的全部成员（`faux.d.ts`）：
+
+| 成员 | 含义 |
+|---|---|
+| `provider: Provider` | 交给 `modelRuntime.registerNativeProvider(faux.provider)` |
+| `api`、`models` | 本次注册的 API 标识与模型元组；`models[0]` 是默认模型 |
+| `getModel()` | 返回第一个模型，即默认模型 |
+| `getModel(id)` | 按 id 查，未知 id 返回 `undefined` |
+| `state` | `{ callCount, deferredFetchCount, cancelledDeferred }`，请求计数与 deferred 记录 |
+| `setResponses(steps)` | 替换整个回复队列 |
+| `appendResponses(steps)` | 往队尾追加 |
+| `getPendingResponseCount()` | 队列中剩余回复数 |
+
+句柄上没有 `unregister`。要撤销注册用 `modelRuntime.unregisterProvider(faux.provider.id)`；同一个 provider id 再次 `registerNativeProvider` 会替换旧 provider（`dist/core/model-runtime.js`）。`faux.d.ts` 还导出 `createFauxCore`（把流函数挂到别的 `Models` 集合）与带 `unregister` 的 `FauxProviderRegistration`；用 `ModelRuntime` 时直接用 `fauxProvider` 的句柄即可。
+
+`RegisterFauxProviderOptions`（全部字段）：
+
+| 选项 | 默认 | 用途 |
+|---|---|---|
+| `provider` | `"faux"` | provider id。同一 runtime 上注册多个 faux 时必须各不相同，否则后者替换前者 |
+| `api` | `faux:<时间戳>:<随机>` | API 标识；一般不用管，除非要断言 model 的 `api` |
+| `models` | `[{ id: "faux-1", name: "Faux Model", reasoning: false, input: ["text","image"], contextWindow: 128000, maxTokens: 16384 }]` | 模型目录；`reasoning: true` 才能让 `thinkingLevel` 不被截成 `off` |
+| `tokensPerSecond` | 未设 | 每块流式增量前的延迟。未设时用 `queueMicrotask` 立即推进 |
+| `tokenSize` | `{ min: 3, max: 5 }` | 每次流式增量的 token 数，实际字符数为 token 数 × 4 |
+| `deferred` | 未设 | `{ pendingFetches, pollAfterMs }`，只在测 `fetchDeferred` 这条 deferred-response 路径时用 |
+
+`models` 条目还可以给 `name`、`inputLimits`、`cost`、`contextWindow`、`maxTokens`。`cost` 只影响 model 元数据，不影响 faux 回复里的 usage（那里恒为 0）。
+
+## 回复步骤与内容辅助
+
+`FauxResponseStep` 有两种：
+
+- 一条 `AssistantMessage`：`fauxAssistantMessage(content, options?)`。
+- 一个工厂：`(context, options, state, model) => AssistantMessage | Promise<AssistantMessage>`。每次模型请求调用一次，适合按请求内容分支、按 `state.callCount` 计数、或让两个会话各拿到自己的答案。
+
+`fauxAssistantMessage` 的 `options`：`stopReason`（默认 `"stop"`）、`errorMessage`、`deferred`、`responseId`、`timestamp`。`content` 可以是字符串，也可以是内容块或数组。
 
 ```ts
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
-import {
-  fauxAssistantMessage,
-  fauxToolCall,
-  fauxText,
-  fauxThinking,
-} from "@earendil-works/pi-ai/providers/faux";
-import {
-  ModelRuntime,
-  SessionManager,
-  createAgentSession,
-} from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, type FauxProviderHandle } from "@earendil-works/pi-ai";
 
-const faux = registerFauxProvider({ tokensPerSecond: 100 });
+declare const faux: FauxProviderHandle;
 
-// 配 ModelRuntime（取代旧的 AuthStorage.inMemory + ModelRegistry.inMemory 组合）
-const modelRuntime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
-modelRuntime.registerProvider(faux.models[0].provider, {
-  baseUrl: faux.models[0].baseUrl,
-  apiKey: "faux-key",
-  api: faux.api,
-  models: faux.models.map((m) => ({
-    id: m.id, name: m.name, api: m.api,
-    reasoning: m.reasoning, input: m.input, cost: m.cost,
-    contextWindow: m.contextWindow, maxTokens: m.maxTokens, baseUrl: m.baseUrl,
-  })),
+const call = fauxToolCall("demo", { text: "hi" }, { id: "call-1" });
+// 一次工具调用需要两条回复：先给工具调用，工具结果回来后再给最终答复。
+faux.setResponses([
+  fauxAssistantMessage([fauxThinking("think first"), fauxText("calling demo"), call]),
+  fauxAssistantMessage("done"),
+]);
+```
+
+`fauxText` / `fauxThinking` / `fauxToolCall` 分别构造 `text`、`thinking`、`toolCall` 内容块；`fauxToolCall` 的第三个参数可固定 `id`，便于断言嵌套调用。上述内容块的形状由测试 `faux content helpers build the blocks the agent loop consumes` 固定。
+
+**每发生一次 provider 请求就消费一条回复。** 一轮里模型调用一次工具后还会再请求一次，所以“工具调用 + 最终答复”至少要排两条。压缩摘要、分支摘要也是 provider 请求，同样从这个队列取响应。不要把两条回复当成一轮。
+
+## 流式速度控制
+
+```ts
+import { fauxProvider } from "@earendil-works/pi-ai";
+
+const faux = fauxProvider({
+  provider: "faux-slow",
+  api: "faux-slow-api",
+  tokensPerSecond: 50,
+  tokenSize: { min: 2, max: 4 },
 });
-
-// 预设完整的多轮交互序列
-faux.setResponses([
-  // 第 1 轮：纯文本回复
-  fauxAssistantMessage("Hello! I'm a mock assistant."),
-
-  // 第 2 轮：thinking + text + tool call
-  fauxAssistantMessage(
-    [fauxThinking("user wants config..."), fauxText("Let me check."),
-     fauxToolCall("read", { file_path: "/src/config.ts" })],
-    { stopReason: "toolUse" },
-  ),
-
-  // 第 3 轮：动态响应（工厂函数，4 个参数）
-  (context, _options, state, model) => {
-    const userMsg = context.messages.at(-1);
-    return fauxAssistantMessage(
-      `[${model.id}] Call #${state.callCount}. Tools: ${context.tools?.length ?? 0}`,
-    );
-  },
-
-  // 第 4 轮：模拟错误（stopReason="error" → stream 发 error 事件）
-  fauxAssistantMessage("Simulated failure", {
-    stopReason: "error",
-    errorMessage: "Simulated failure",
-  }),
-]);
-
-const { session } = await createAgentSession({
-  model: faux.getModel(),
-  sessionManager: SessionManager.inMemory(),
-  modelRuntime,                  // 接 modelRuntime（不接 modelRegistry）
-  tools: ["read"],
-});
-
-try {
-  await session.prompt("hi");
-  await session.prompt("check config");
-  await session.prompt("dynamic");
-  await session.prompt("fail me");
-
-  console.log("Total LLM calls:", faux.state.callCount);
-  console.log("Pending:", faux.getPendingResponseCount());
-} finally {
-  session.dispose();
-  faux.unregister();
-}
 ```
 
-## ⚠️ compat vs 非 compat 返回值不可混用
-
-本文档通篇使用 compat 路径 `registerFauxProvider()`（返回 `FauxProviderRegistration`）。非 compat 路径 `fauxProvider()` 返回 `FauxProviderHandle`。两者字段不同，**不能混用**：
-
-| 字段 | `FauxProviderRegistration`（compat） | `FauxProviderHandle`（非 compat） |
-|------|--------------------------------------|-----------------------------------|
-| `.provider` | ❌ 无 | ✅ `Provider` 对象 |
-| `.api` | ✅ `string` | ✅ `string` |
-| `.models` | ✅ `Model[]` | ✅ `Model[]` |
-| `.getModel()` | ✅ | ✅ |
-| `.state` | ✅ | ✅ |
-| `.setResponses()` | ✅ | ✅ |
-| `.appendResponses()` | ✅ | ✅ |
-| `.getPendingResponseCount()` | ✅ | ✅ |
-| `.unregister()` | ✅ | ❌ 无 |
-
-**P0 教训**：如果你用 compat 路径（`registerFauxProvider`），`faux.provider` 是 `undefined`，传给 `modelRuntime.registerProvider()` 会报错。compat 路径应改用 `faux.models[0].provider`（string 类型）。非 compat 路径（`fauxProvider()`）才有 `.provider`（Provider 对象）。
-
-## `RegisterFauxProviderOptions` 完整字段
-
-源码：`packages/ai/src/providers/faux`
-
-| 字段 | 类型 | 默认 | 含义 |
-|------|------|------|------|
-| `api` | `string` | `faux:<ts>:<rand>`（`randomId(DEFAULT_API)`，不传时；faux）。显式传 `api` 才固定为该值 | API 标识。**传自定义值时**：调 `registerFauxProvider({ api: "faux:test" })` 后，所有 message 的 `.api` 字段都会被改写成 `"faux:test"`（见 faux `cloneMessage`） |
-| `provider` | `string` | `"faux"` | Provider 标识。和 `api` 一样会被改写到 message |
-| `models` | `FauxModelDefinition[]` | 单模型 `faux-1` | 模型列表。第一个模型是 `getModel()` 的默认返回 |
-| `tokensPerSecond` | `number` | `undefined`（即瞬时） | 流式速率。`<= 0` 或 `undefined` 都表示不延迟（faux）。**用于模拟真实流式时序** |
-| `tokenSize` | `{ min?, max? }` | `{ min: 3, max: 5 }` | 每个 delta chunk 的 token 大小区间（字符数 = tokenSize × 4）。**只影响 delta 粒度，不影响总内容** |
-
-### `FauxModelDefinition` 字段
-
-源码：`packages/ai/src/providers/faux`
-
-| 字段 | 类型 | 默认 | 含义 |
-|------|------|------|------|
-| `id` | `string` | **必填** | 模型 id（如 `"faux-fast"`） |
-| `name` | `string?` | = `id` | 显示名 |
-| `reasoning` | `boolean?` | `false` | 是否支持 thinking。**影响**：`streamWithDeltas` 不会因 reasoning false 拒发 thinking 块，但上层 Agent 会在 `thinkingLevel !== "off"` 时检查 model.reasoning 决定是否发 thinking 参数 |
-| `input` | `("text"\|"image")[]?` | `["text", "image"]` | 支持的输入类型 |
-| `cost` | `{ input, output, cacheRead, cacheWrite }?` | 全 0 | 单价（Faux 永远算 0 成本） |
-| `contextWindow` | `number?` | `128000` | 上下文窗口 |
-| `maxTokens` | `number?` | `16384` | 单次最大输出 |
-
-## 工厂函数：动态生成响应
-
-队列里除了 `AssistantMessage`，还可以放 **工厂函数**。源码：`packages/ai/src/providers/faux`
-
-```ts
-export type FauxResponseFactory = (
-  context: Context,
-  options: StreamOptions | undefined,
-  state: { callCount: number },
-  model: Model<string>,
-) => AssistantMessage | Promise<AssistantMessage>;
-```
-
-| 参数 | 类型 | 含义 |
-|------|------|------|
-| `context` | `Context` | 完整上下文——`systemPrompt` / `messages`（含历轮 toolResult）/ `tools`（含 schema） |
-| `options` | `StreamOptions \| undefined` | stream 调用选项，含 `sessionId`、`cacheRetention`、`signal`（abort）、`apiKey` 等 |
-| `state` | `{ callCount: number }` | 调用计数器（**注意**：调用 factory 前 callCount 已经自增，所以首次 factory 收到的是 `callCount: 1`） |
-| `model` | `Model<string>` | 当前请求的 model 实例（多模型时用于分支） |
-
-**返回值**：`AssistantMessage` 或 `Promise<AssistantMessage>`（支持 async）。返回 Promise 时会 await，适合做异步上下文读取。
-
-**常见用法**：
-
-```ts
-// 按 model.id 分支
-faux.setResponses([
-  (_ctx, _opt, _state, model) =>
-    model.reasoning
-      ? fauxAssistantMessage([fauxThinking("hmm..."), fauxText("ok")])
-      : fauxAssistantMessage("ok"),
-]);
-
-// 异步读取数据库
-faux.setResponses([
-  async (ctx) => {
-    const expected = await db.query("select ...");
-    return fauxAssistantMessage(`expected: ${expected}`);
-  },
-]);
-
-// 测试 abort
-faux.setResponses([
-  async (_ctx, opt) => {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    if (opt?.signal?.aborted) {
-      return fauxAssistantMessage("aborted", { stopReason: "aborted", errorMessage: "aborted" });
-    }
-    return fauxAssistantMessage("done");
-  },
-]);
-```
-
-## 错误注入：3 种方式
-
-### 方式 1：`stopReason: "error"` + `errorMessage`（构造错误 AssistantMessage）
-
-```ts
-faux.setResponses([
-  fauxAssistantMessage("Simulated 500", {
-    stopReason: "error",
-    errorMessage: "Internal Server Error",
-  }),
-]);
-```
-
-**行为**（faux）：stream 会发 `{ type: "error", reason: "error", error: message }` 事件，然后 `stream.end(message)`。**注意**：内容 `"Simulated 500"` 仍然会被流式输出（走 text_start / text_delta / text_end），只是在末尾发 error 事件而不是 done。
-
-### 方式 2：Factory 抛异常
-
-```ts
-faux.setResponses([
-  (_ctx, _opt, _state, _model) => {
-    throw new Error("boom");
-  },
-]);
-```
-
-**行为**（faux）：被 try/catch 捕获，发出 `{ type: "error", reason: "error", error: errorMessage }`，其中 errorMessage 是 `error.message`（Error 实例）或 `String(error)`（其他值）。**和方式 1 区别**：不会流式输出任何 content（content 是空数组）。
-
-### 方式 3：队列耗尽自动错误
-
-不预设足够响应即可：
-
-```ts
-faux.setResponses([fauxAssistantMessage("only one")]);
-await session.prompt("first");   // OK
-await session.prompt("second");  // 抛 "No more faux responses queued"
-```
-
-**行为**（faux）：构造 `errorMessage: "No more faux responses queued"` 的 AssistantMessage，stopReason 为 "error"。
-
-> **测试断言**：所有 3 种错误都让最终 `AssistantMessage.stopReason === "error"`、`errorMessage` 非空。差异在 stream 中途是否有 content delta。
-
-## 流式模拟行为
-
-Faux Provider 不创建真连接，但**模拟**流式时序，方便测试 UI delta 处理。
-
-### `tokensPerSecond` 控制整体速率
-
-```ts
-const faux = registerFauxProvider({ tokensPerSecond: 10 });  // 慢速
-```
-
-- `undefined` 或 `<= 0`：每个 chunk 走 `queueMicrotask`，几乎瞬时
-- 正数：每个 chunk 延迟 `(tokens / tokensPerSecond) * 1000` ms（faux）
-
-### `tokenSize` 控制 delta 粒度
-
-```ts
-const faux = registerFauxProvider({ tokenSize: { min: 1, max: 1 } });  // 每次只 1 token
-```
-
-输入文本被切成 `tokenSize * 4` 个字符的 chunk（faux），每个 chunk 之间按 `tokensPerSecond` 延迟。
-
-### Abort 行为
-
-streamWithDeltas 在每个 chunk 边界检查 `signal?.aborted`（faux、341-346 等）：
-
-- **stream 开始前 abort**：发 `{ type: "error", reason: "aborted", error: abortedMessage }`，`content: []`
-- **stream 中途 abort**：已发出的 delta 保留，后续不发；末尾发 `error` 事件，`stopReason: "aborted"`、`errorMessage: "Request was aborted"`
-
-## Usage 估算：自动 + 可选 prompt cache 模拟
-
-**自动估算**（faux）：每次响应都会算 usage，无需手动指定。
-
-| 字段 | 算法 |
-|------|------|
-| `input` | `Math.ceil(serializeContext(context).length / 4)` |
-| `output` | `Math.ceil(assistantContentToText(content).length / 4)` |
-| `cacheRead` | 见下方 cache 逻辑 |
-| `cacheWrite` | 见下方 cache 逻辑 |
-| `totalTokens` | `input + output + cacheRead + cacheWrite` |
-| `cost` | 永远全 0（faux） |
-
-**Context 序列化**（faux）：`system:<prompt> + 每条 message + tools JSON`。具体见 `serializeContext`。
-
-### Prompt cache 模拟（per sessionId）
-
-如果 `options.sessionId` 存在且 `cacheRetention !== "none"`（faux）：
-
-- **首次**：`cacheWrite = input tokens`、`cacheRead = 0`
-- **后续**（相同 sessionId）：算与上次 prompt 的**公共前缀**长度，前缀部分计入 `cacheRead`，差异部分计入 `cacheWrite`、`input = promptTokens - cacheRead`
-- **跨 sessionId**：不共享 cache（faux 查 `promptCache.get(sessionId)`）
-
-> **测试断言**：`first.usage.cacheWrite > 0`、`second.usage.cacheRead > 0`、`crossSession.usage.cacheRead === 0`。源码测试：`packages/ai/test/faux-provider.test`。
-
-## `FauxContentBlock` 类型限制
-
-源码：`packages/ai/src/providers/faux`
-
-```ts
-export type FauxContentBlock = TextContent | ThinkingContent | ToolCall;
-```
-
-**不能放 ImageContent**——faux 的 `fauxAssistantMessage` 只接受上述 3 种 block。如果想测试 image 输入，要在 **user message** 那侧塞 image（context.messages[].content 支持 ImageContent），faux 的 `serializeContext` 会把 image 算成 `[image:mime:length]` 估算 token（faux）。
-
-## `fauxAssistantMessage` 完整签名
-
-源码：`packages/ai/src/providers/faux`
-
-```ts
-function fauxAssistantMessage(
-  content: string | FauxContentBlock | FauxContentBlock[],
-  options?: {
-    stopReason?: AssistantMessage["stopReason"];  // 默认 "stop"
-    errorMessage?: string;                        // 默认 undefined
-    responseId?: string;                          // 默认 undefined
-    timestamp?: number;                           // 默认 Date.now()
-  },
-): AssistantMessage;
-```
-
-**重要**：返回的 message 的 `api` / `provider` / `model` 字段是**占位**（`"faux"` / `"faux"` / `"faux-1"`，见 faux）。在 stream 流式时会被 `cloneMessage`（faux）**改写**为 `registerFauxProvider` 时传入的 `api` / `provider` / 当前 model id。所以测试时如果断言 `message.provider === "my-custom"`，要记得 `registerFauxProvider({ provider: "my-custom" })`。
-
-## `AssistantMessageEvent` 协议（stream 事件类型）
-
-Faux 发出的事件符合 `packages/ai/src/types` 的协议。完整 12 种：
-
-| 事件 type | 何时发 | 关键字段 |
-|-----------|-------|---------|
-| `start` | stream 开始 | `partial: AssistantMessage`（content 空数组） |
-| `text_start` | 文本块开始 | `contentIndex` / `partial` |
-| `text_delta` | 文本块增量 | `delta: string` / `contentIndex` / `partial` |
-| `text_end` | 文本块结束 | `contentIndex` / `content: string`（完整文本）/ `partial` |
-| `thinking_start` | thinking 块开始 | `contentIndex` / `partial` |
-| `thinking_delta` | thinking 块增量 | `contentIndex` / `delta: string` / `partial` |
-| `thinking_end` | thinking 块结束 | `contentIndex` / `content: string`（完整文本）/ `partial` |
-| `toolcall_start` | 工具调用开始 | `contentIndex` / `partial`（arguments 空对象） |
-| `toolcall_delta` | 工具参数 JSON 增量 | `contentIndex` / `delta: string`（JSON 片段）/ `partial` |
-| `toolcall_end` | 工具调用结束 | `contentIndex` / `toolCall: ToolCall`（完整对象）/ `partial` |
-| `done` | 正常结束 | `reason: "stop" \| "length" \| "toolUse"` / `message` |
-| `error` | 异常结束 | `reason: "aborted" \| "error"` / `error: AssistantMessage` |
-
-> **`done` 和 `error` 是互斥终止事件**：每个 stream 必发其一，且是最后一个事件。
-
-## 常见误期待与陷阱
-
-1. **❌ 只传 `model: faux.getModel()` 就期望能跑** → 默认 ModelRuntime 不认识 faux provider，streamFn 会因 `getAuth` 返回 undefined 抛错。**必做**：同时传 `modelRuntime`（已配 faux provider 的）。见最大陷阱节。
-2. **❌ 期望 `faux.unregister()` 会清理 ModelRuntime** → 不会。`unregister` 只调 `unregisterApiProviders(sourceId)` 删 api-registry（compat 定义 / 172-174 方法体），ModelRuntime 中通过 `registerProvider` 注册的 provider 配置仍然在。如果测试间需要"干净状态"，要重建 `ModelRuntime.create({ modelsPath: null })` 或单独调 `modelRuntime.unregisterProvider("faux")`。
-3. **❌ 期望 `state.callCount` 在 `setResponses` 后重置** → 不会。`callCount` 是 streamFn 调用次数累加（faux），只增不减。`setResponses` 只换队列。要重置 callCount 必须重新 `registerFauxProvider()`。
-4. **❌ 期望 `tokensPerSecond: 0` 表示"尽可能快"** → 实际是走 `queueMicrotask`（faux），即下一个微任务就发 chunk，**仍然不是同步**。要完全同步只能不传（undefined）。
-5. **❌ 期望 factory 抛错会终止 agent loop** → 不会。Faux 把异常包装成 `AssistantMessage(stopReason: "error")` 返回（faux），agent loop 看到的是"一次失败调用"，可能触发重试或传给上层错误处理。要彻底终止需要让 agent 进入 fatal 状态（如连续错误超过 retry 上限）。
-6. **❌ 期望 factory 里的 `state.callCount` 是 0（首次调用）** → 实际是 1（faux 在 factory 调用前就自增）。第 N 次调用收到的是 N。
-7. **❌ 期望 `fauxAssistantMessage` 接受 `ImageContent`** → 不接受（faux `FauxContentBlock` 只有 3 种）。要测 image 输入走 user message 侧。
-8. **❌ 期望 `api: "anthropic-messages"` 能让 faux 伪装成 anthropic** → `api` 字段只是个标识，不会走真实 anthropic 协议。streamFn 是 faux 自己的本地实现（faux），和 anthropic SDK 完全无关。要测真实 anthropic 行为去用 Mock Service Worker 或 H02 代理。
-9. **❌ 期望 abort 后 content 是完整的** → 不是。abort 时已经发出的 delta 保留在 partial.content 里，但**没发完的 block 会停在中间**（如 text 只有一半）。`stopReason: "aborted"`、`errorMessage: "Request was aborted"`。
-10. **❌ 期望多模型共用一个响应队列** → 不是。`pendingResponses` 是 per-provider 的（faux），所有模型共享同一队列。如果要多模型分别响应，要在 factory 内根据 `model.id` 分支。
-
-## 变体与延伸
-
-- 接入真实自定义 Provider → [H02](H02-custom-provider.md)
-- 完全手写 ResourceLoader / ModelRegistry → [H01](H01-full-control.md)
-- 测试工具拦截扩展 → [场景 E01](E01-tool-intercept.md)
-- Faux 完整源码 → `packages/ai/src/providers/faux.ts`
-- Faux 官方测试用例 → `packages/ai/test/faux-provider.test.ts`（覆盖 cache / abort / 多模型 / 错误注入等）
-- coding-agent 用 Faux 的真实测试 harness → `packages/coding-agent/test/suite/harness`
+`tokensPerSecond` 适合把一次运行保持在“正在流式”的状态，用来测中止、steer / followUp、并发事件桥。设得太低会让测试真的变慢；几十到几千之间按回复长度选。测试 `tokensPerSecond and tokenSize control how the reply is chunked into stream deltas`：设置 `tokenSize: { min: 1, max: 1 }` 时一条短回复会被拆成多个 `text_delta`，拼接后与原文一致。
+
+## 关键规则
+
+- **总是显式传 `model: faux.getModel()`**。刚注册 faux 就创建会话时，可用性快照里还没有它，不传模型会话会落在 `provider` / `id` 均为 `"unknown"` 的占位模型上，直到 `prompt()` 才抛 “No API key found”（测试 `faux availability is asynchronous: not configured right after registration, configured once a refresh has run`、`createAgentSession right after registering the faux provider cannot select it automatically`、`createAgentSession reports no fallback message for an explicit model, and the no-models message when nothing can be selected`）。
+- **队列是 FIFO、属于该 provider，不是一个会话一份**。`faux.js` 的 `pendingResponses` 在 `createFauxCore` 闭包里，两个会话共用一个 provider 时按请求到达顺序被任意一方取走；自动 / 手动压缩摘要与分支摘要也从同一队列取响应（测试 `an auto-compaction summary consumes a response from the same faux queue as the conversation` 与 `a branch summary consumes a response from the same faux queue as the conversation` 固定了这一点）。多会话测试给每个会话各自的 faux provider（不同 `provider` / `api`），测试 `two AgentSessions share one ModelRuntime and keep separate histories` 确认两个并发会话互不串话。
+- **回复可以写成函数而不是固定值**。函数能读到本次请求的完整 transcript，既做断言又做分支，比“按顺序摆 N 条回复”稳。
+- **请求检查用 `getCurrentSystemPrompt` / `getCurrentTools`，不要读 `session.messages`**。后者包含工具结果、压缩边界等，且首条系统消息不是渲染后的提示词。
+- **测试结束先派发 `session_shutdown` 再 `dispose()`**。`dispose()` 不派发它，依赖 shutdown 的扩展资源不会释放（测试 `dispose() does not emit session_shutdown; emitting it before dispose does`）。
+- **不要把 faux 当协议兼容测试**。它绕过 HTTP、SSE、鉴权与 usage 计算；这些要用本地 `127.0.0.1` 服务加真实兼容协议测。
+
+## faux 做不到的事
+
+- 不校验 wire protocol：没有 HTTP、SSE 事件形状、请求头或工具 schema 的往返。
+- 不计真实成本：`usage` 是字符数估算，`cost` 恒 0。
+- 不模拟 provider 侧的截断、溢出、限流；要测重试与溢出压缩，需要脚本化 `stopReason: "error"` 或真实的本地端点。
+- 不证明模型会遵守提示词；它只能证明你把什么发给了模型。
+
+## 踩坑
+
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| `prompt()` 报 “No API key found for the selected model.” | 没传 `model`，而创建会话时 faux 的可用性检查还没完成 | 显式 `model: faux.getModel()`；创建后检查 `modelFallbackMessage` |
+| 第二条 assistant 消息变成 `stopReason: "error"`，`errorMessage` 是 “No more faux responses queued” | 队列耗尽 | 用 `setResponses` / `appendResponses` 补足；工具调用后还要一条最终回复 |
+| 排好的对话回复被摘要拿走，随后真正的对话请求报 “No more faux responses queued” | 压缩摘要 / 分支摘要和对话共用同一个 faux 队列 | 给摘要也排响应，或测试时关掉自动压缩、避免触发 `navigateTree` 的 summarize |
+| 工具调用没有执行，模型直接“答复” | 只排了文本回复，或把工具调用写成了字符串 | 用 `fauxToolCall(name, args)` 构造内容块 |
+| 两个并发会话拿到了对方的回答 | 共用了一个 faux provider 的先进先出队列 | 每个会话使用独立 provider，或让回复函数按 `context` 分支 |
+| 测试卡住数秒才结束 | `tokensPerSecond` 太低且回复太长 | 提高速度；只为需要“运行中”的测试放慢 |
+| `thinkingLevel` 始终是 `off` | 默认 faux 模型 `reasoning: false` | `models: [{ id: "faux-reasoning", reasoning: true }]` 后再选该模型 |
+| 断言 usage 成本时报 0 | faux 的 usage 是估算，成本恒 0 | 不要在 faux 上断言真实成本 |
+
+## 相关
+
+- 可复用的离线测试工具：[kit.ts](../../validation/src/kit.ts) ｜ 本主题的验证测试在 18 号文件里，上表后三行各由其中一条固定：测试 `tokensPerSecond and tokenSize control how the reply is chunked into stream deltas`、`an exhausted faux queue yields a model error message instead of throwing`、`the faux provider reports zero cost even though it estimates token usage`
+- 真实兼容端点的联调：[H02](H02-custom-provider.md) ｜ 流式事件桥接：[E06](E06-streaming-events.md)
+- 最小会话与默认值：[A01](A01-minimal-startup.md) ｜ 选模与占位模型：[A02](A02-model-selection.md)

@@ -1,261 +1,180 @@
-# AgentSession
+# 02 · AgentSession 速查
 
-## 这是什么
+> 适用 1.8.0 ｜ 何时读：要调用会话对象的方法、确认返回值与触发时机，或排查"prompt 不返回 / 改工具没生效 / 停不下来" ｜ 核对来源：`dist/core/agent-session.d.ts`、`src/core/agent-session.ts`、`docs/sdk.md`、`validation/src/01-session.test.ts`、`validation/src/20-sdk-session.test.ts`
 
-`AgentSession` 是 `createAgentSession()` 返回的**会话实例**。它提供对话、中断、模型切换、事件订阅、状态读取等所有核心操作。一个 Session 代表一次完整的对话生命周期。
+## 目标与常见误区
 
-## 核心方法
+`AgentSession` 是一个会话的控制面：驱动运行、排队消息、切换模型与工具、压缩、导出。它**不是历史权威**，`SessionManager` 才是；给 `session.agent.state.messages` 赋值不会改变模型看到的持久上下文。
 
-### prompt()
+三个常见误解：`prompt()` 在 `agent_end` 时返回（实际是 `agent_settled` 之后）；模型出错会抛异常（实际是 `stopReason: "error"` 的消息）；`dispose()` 会通知扩展（实际不会派发 `session_shutdown`）。
+
+## 依赖与状态
+
+| 成员 | 类型 | 含义 |
+|---|---|---|
+| `agent` | `Agent` | 底层循环。`agent.state` 可读，但历史以 `sessionManager` 为准 |
+| `sessionManager` | `SessionManager` | 持久或内存中的条目树与叶子；改历史用它 |
+| `settingsManager` | `SettingsManager` | 会话读取的设置 |
+| `modelRuntime` | `ModelRuntime` | 模型目录、凭据与 provider 注册 |
+| `resourceLoader` | `ResourceLoader` | 提示词、扩展、skills 等资源 |
+| `extensionRunner` | `ExtensionRunner` | 扩展运行器；手动派发 `session_shutdown` 时用它 |
+| `state` | `AgentState` | 底层状态快照，含 `messages` / `model` / `thinkingLevel` / `tools` |
+| `messages` | `AgentMessage[]` | 当前上下文里的全部消息，含 custom 与 bash 消息 |
+| `model` | `Model<Api> \| undefined` | 当前模型；自动选模失败时是 `unknown/unknown` 占位 |
+| `routedModel` | `{ model; thinkingLevel? } \| undefined` | 虚拟模型路由下，最近一次成功响应的物理模型 |
+| `thinkingLevel` | `ThinkingLevel` | 已按模型能力截断的实际档位 |
+| `systemPrompt` | `string`（只读） | 当前生效的系统提示词，含尚未发给模型的变更 |
+| `isStreaming` / `isIdle` | `boolean` | `isStreaming`：正在处理运行或运行后的续跑；`isIdle`：没有运行、压缩、分支摘要、重试或排队续跑 |
+| `isCompacting` / `isRetrying` | `boolean` | 压缩或分支摘要 / 自动重试进行中（测试 `session.isCompacting is true while a branch summary is being made, and session_before_compact is not dispatched for it`） |
+| `retryAttempt` | `number` | 当前重试次数，0 表示未重试 |
+| `autoCompactionEnabled` / `autoRetryEnabled` | `boolean` | 自动压缩 / 自动重试是否开启 |
+| `sessionFile` / `sessionId` / `sessionName` | `string \| undefined` / `string` / `string \| undefined` | 当前会话文件、id、显示名 |
+| `steeringMode` / `followUpMode` | `"all" \| "one-at-a-time"` | 队列投递模式，来自设置 |
+| `scopedModels` / `setScopedModels(array)` | 只读数组 / `void` | `cycleModel()` 的轮换集合；用 setter 更新 |
+| `promptTemplates` | 只读数组 | 已加载的文件模板 |
+| `cacheWarmingStatus` / `setCacheWarmingMode(mode)` | `CacheWarmingStatus \| undefined` / `void` | 缓存预热状态；setter 持久化模式并立即调整预热行为 |
+| `getContextUsage()` | `ContextUsage \| undefined` | 当前上下文的 token 用量 |
+| `getSessionStats()` | `SessionStats` | 用户/助手/工具调用/结果计数与累计 token、成本；跨全部条目统计 |
+| `getLastAssistantText()` | `string \| undefined` | 最后一条 assistant 的文本 |
+| `refreshContext()` | `void` | 你在外部改了 `SessionManager` 后，用它刷新公开转录 |
+
+## 运行控制
+
+`prompt(text, options?: PromptOptions)` 的选项：`expandPromptTemplates`（默认 `true`，含扩展命令与 skill/模板展开）、`images`、`streamingBehavior`（`"steer" | "followUp"`，运行中必填）、`source`（默认 `"interactive"`）、`preflightResult`（RPC 内部钩子）。
+
+| 成员 | 签名摘要 | 行为 |
+|---|---|---|
+| `prompt` | `(text, options?) => Promise<void>` | 启动或排队一轮运行。确实发起运行时，在这次运行结算、`agent_settled` 的处理器都返回之后 resolve，含自动重试（据 `docs/sdk.md` 与 `dist/core/agent-session.js`）；文本被接走时不发起运行就 resolve，但仍要等接走它的处理器返回；被推迟时立即 resolve；模型错误不抛异常。运行中的普通文本不传 `streamingBehavior` 会 reject，传了则按 `steer` / `followUp` 排队（测试 `prompt() during a run requires streamingBehavior; steer() and followUp() queue instead`、`prompt(text, { streamingBehavior }) queues during a run instead of rejecting`、`prompt(text, { streamingBehavior: 'followUp' }) queues the text as a follow-up message during a run`）。两个例外排在 streaming 检查之前：`prompt("/cmd")` 命中扩展命令时直接执行并 resolve，被 `input` 处理器 `handled` 的文本直接 resolve，都不需要 `streamingBehavior`，也不进队列（测试 `a prompt() sent during a run resolves without streamingBehavior when an extension command or an input handler takes it`）。非运行态先校验模型与凭据。被 `input` 处理器或扩展命令处理掉的输入不会启动运行，`prompt()` 照常 resolve（见 [服务端接入](../server-integration.md)）；订阅回调抛出的异常会让它 reject（见 [04](04-events.md)） |
+| `steer` | `(text, images?, { source? }) => Promise<"queued" \| "handled">` | 当前 assistant 回合及其工具调用结束后、下一次 LLM 调用前投递。`input` 扩展处理器吞掉时返回 `"handled"`（测试 `steer() returns 'handled' when an input handler consumes the text`） |
+| `followUp` | 同上 | 当前运行的所有待办（工具、steering）结束后才投递 |
+| `abort` | `() => Promise<void>` | 停止运行、重试、压缩与分支摘要，并等待空闲。运行已经开始时 `agent_settled.aborted` 为真（测试 `a tool that observes its signal records an aborted result and the agent settles aborted`）；在 `agent_before_settle` 边界上中止时，最后一条回复的 `stopReason` 仍是 `"stop"`（测试 `runOnce rejects 'run was aborted' when an agent_before_settle handler aborts, although the reply's stopReason stays stop`）。它是协作式的：只取消**已经开始**的运行，且要等工具与扩展处理器返回；`prompt()` 预检阶段调用它立即返回，那次 prompt 照常发起运行（测试 `abort() during prompt preflight returns as idle while the prompt still starts a model run`），永不返回的处理器会让它一直等（见 [F04](../scenarios/F04-abort-session.md)） |
+| `waitForIdle` | `() => Promise<void>` | 只等待，不取消。等待期间 `isStreaming` 保持 true（测试 `waitForIdle() waits for the run without aborting it`） |
+| `setSteeringMode(mode)` / `setFollowUpMode(mode)` | `("all" \| "one-at-a-time") => void` | 写入设置，影响后续排队消息的投递方式 |
+| `abortRetry()` | `void` | 取消进行中的自动重试 |
+| `setAutoRetryEnabled(enabled)` | `void` | 切换自动重试 |
+| `sendUserMessage` | `(content, { deliverAs?, expandPromptTemplates? }) => Promise<void>` | 发起或排队一轮运行（若被 `input` 处理器 `handled`，则不发起，见上）；内部转调 `prompt()`，`expandPromptTemplates` 默认 `false`（测试 `sendUserMessage without options starts a run without dispatching an extension command and resolves after the run`、`sendUserMessage starts a run; sendCustomMessage without triggerTurn only appends`） |
+| `sendCustomMessage` | `(message, { triggerTurn?, deliverAs?: "steer" \| "followUp" \| "nextTurn" }) => Promise<void>` | `deliverAs` 为 `"steer"` / `"followUp"` 时写入 `custom_message` 条目：运行中不触发会推迟到回合结束，空闲且不触发时只追加、不请求模型（测试 `sendUserMessage starts a run; sendCustomMessage without triggerTurn only appends`、`sendCustomMessage without triggerTurn while idle appends one custom_message entry and makes no model request`、`sendCustomMessage during a run with triggerTurn: false defers its custom_message entry until the turn ends`、`sendCustomMessage with deliverAs 'steer' or 'followUp' during a run persists custom_message entries`）。`deliverAs: "nextTurn"` 时**调用当下只进待发队列**，下一次运行开始才写入条目（测试 `sendMessage(..., { deliverAs: 'nextTurn' }) queues the message: no custom_message entry exists until the next prompt starts`）、进入模型上下文（测试 `pi.sendMessage persists a custom_message entry that later requests carry`） |
+| `clearQueue` | `() => { steering: string[]; followUp: string[] }` | 清空并返回排队消息 |
+| `pendingMessageCount` | `number` | steering + followUp 的总数 |
+| `getSteeringMessages()` / `getFollowUpMessages()` | `readonly string[]` | 只读快照 |
+| `subscribe` | `(listener) => () => void` | 宿主观察通道。同步调用、不被等待；返回取消函数。会话被替换后旧订阅失效 |
+| `dispose` | `() => void` | 中止当前工作、断开 agent、移除监听。**不派发 `session_shutdown`**（测试 `dispose() does not emit session_shutdown; emitting it before dispose does`）；长驻进程先手动 `extensionRunner.emit({ type: "session_shutdown", reason: "quit" })`。它是不可逆终点：运行中 `dispose()` 后 `waitForIdle()` 仍会返回，之后再 `prompt()` 会照常跑模型，但不派发事件、不写会话条目（测试 `a prompt() after dispose() runs the model but emits no events and writes no session entries`） |
 
 ```ts
-session.prompt(text: string, options?: PromptOptions): Promise<void>
-```
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 
-发送用户消息，触发 Agent 循环。这是最常用的方法。
+declare const session: AgentSession;
 
-```ts
-await session.prompt("What is 2 + 2?");
-```
-
-`PromptOptions`:
-- `images?: ImageContent[]` — 附加图片
-- `expandPromptTemplates?: boolean` — 是否展开文件式 prompt 模板（默认 true）
-- `streamingBehavior?: "steer" | "followUp"` — **流式时必填**。当 `isStreaming === true` 时调用 `prompt()` 必须指定此字段，决定新消息入队方式（`steer` 中断 / `followUp` 排队）；非流式时可省略
-- `source?: InputSource` — 输入来源（默认 "interactive"）
-- `preflightResult?: (success: boolean) => void` — RPC 模式内部 hook，一般用户用不到
-
-### subscribe()
-
-```ts
-session.subscribe(listener: (event: AgentSessionEvent) => void): () => void
-```
-
-订阅会话事件流，用于获取 LLM 响应输出。**返回一个 unsubscribe 函数**，调用它可以取消订阅（长连接/Web 场景断开时务必调用，防止监听器泄漏）。
-
-```ts
-session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+const unsubscribe = session.subscribe((event) => {
+  if (event.type === "message_update" && event.message.role === "assistant" && event.assistantMessageEvent.type === "text_delta") {
     process.stdout.write(event.assistantMessageEvent.delta);
   }
-  if (event.type === "agent_end") {
-    console.log("Agent finished");
-  }
 });
+
+await session.prompt("Explain this repository");
+
+const last = session.messages.findLast((message) => message.role === "assistant") as AssistantMessage | undefined;
+if (last?.stopReason === "error") throw new Error(last.errorMessage ?? "model error");
+if (last?.stopReason === "aborted") throw new Error("run was aborted");
+unsubscribe();
 ```
 
-#### subscribe 能收到的事件清单
+## 模型与推理
 
-`AgentSessionEvent` 共 **23 种**（注：源码 union 中 `auto_retry_end` 重复声明两次，实际 distinct 类型 = 13 session 独有 + 10 来自 AgentEvent）。事件分两类：
-
-**A. 来自 AgentEvent（10 种，扩展层 `pi.on` 也派发）**
-
-| 事件 | 触发时机 | 关键字段 |
-|------|---------|---------|
-| `agent_start` | Agent 主循环开始 | — |
-| `agent_end` | Agent 主循环结束（含重试场景） | `messages` / `willRetry` |
-| `turn_start` | turn 开始（一次 LLM 调用 + 工具链的边界） | **无字段** |
-| `turn_end` | turn 结束 | `message` / `toolResults` |
-| `message_start` / `message_update` / `message_end` | 任意角色消息生命周期 | `message`（`message_update` 多 `assistantMessageEvent`） |
-| `tool_execution_start` | 工具执行开始 | `toolCallId` / `toolName` / `args` |
-| `tool_execution_update` | 工具执行过程 | `toolCallId` / `toolName` / `args` / `partialResult` |
-| `tool_execution_end` | 工具执行结束 | `toolCallId` / `toolName` / `result` / `isError` |
-
-**B. session 独有（13 种，扩展层 `pi.on` 收不到）** ⭐
-
-| 事件 | 触发时机 | 关键字段 |
-|------|---------|---------|
-| `agent_settled` | agent run 完全稳定后触发（所有 retry/compaction/queue 处理完） | — |
-| `queue_update` | `steer()` / `followUp()` 入队消息变化 | `steering` / `followUp`（当前队列内容，`readonly string[]`） |
-| `compaction_start` | 上下文压缩开始 | `reason`（manual / threshold / overflow） |
-| `compaction_end` | 上下文压缩结束 | `reason` / `result?` / `aborted` / `willRetry` / `errorMessage?` |
-| `entry_appended` | 会话文件追加条目 | `entry: SessionEntry` |
-| `session_info_changed` | 会话名字变更 | `name: string \| undefined` |
-| `thinking_level_changed` | 思考等级变化 | `level: ThinkingLevel` |
-| `auto_retry_start` | 自动重试开始（错误恢复） | `attempt` / `maxAttempts` / `delayMs` / `errorMessage` |
-| `auto_retry_end` | 自动重试结束 | `success` / `attempt` / `finalError?` |
-| `summarization_retry_scheduled` | 摘要重试排定 | `attempt` / `maxAttempts` / `delayMs` / `errorMessage` |
-| `summarization_retry_attempt_start` | 摘要重试开始（branchSummary / compaction 两变体） | `source` / 可选 `reason` |
-| `summarization_retry_finished` | 摘要重试完成 | — |
-| `bash_execution_update` | bash 工具执行过程增量输出 | `id?` / `delta` |
-
-> 两层事件互补：A 类多数共有，但扩展层 payload **不一定更丰富**（因事件而异）——
-> - `turn_start` 扩展层多 `turnIndex` + `timestamp`（session 层无字段）；`turn_end` 扩展层只多 `turnIndex`（无 `timestamp`）。
-> - `agent_end` 扩展层反而**更简单**：只有 `messages`，**没有 session 层的 `willRetry`**。
->
-> B 类（session 独有）只有 subscribe 能收；扩展独有事件（`context` / `tool_call` / `tool_result` / `before_agent_start` / `input` / `model_select` / `thinking_level_select`）只有 `pi.on` 能收。
-
-> ⚠️ **subscribe 静默收不到的 7 个事件**：`context` / `tool_call` / `tool_result` / `before_agent_start` / `input` / `model_select` / `thinking_level_select` ——
-> 这些事件只在扩展层（`_extensionRunner.emit`）派发、不在 `AgentSessionEvent` union 中，必须写成扩展走 `pi.on`，详见 [04-events.md 坑 4](04-events.md#坑-47-个扩展独有事件-subscribe-静默收不到--最大集成坑)。
->
-> ⚠️⚠️ **`thinking_level` 系列与 `model` 系列易混**：两者在 `setThinkingLevel` / `setModel` 中是对称的双层派发模式，但有一个关键差异——
-> - **model 系列**：`setModel()` 只派发扩展层 `model_select`，session 层**没有任何对应事件**（subscribe 完全收不到模型切换）。
-> - **thinking_level 系列**：`setThinkingLevel()` 同时派发**两层**——session 层 `thinking_level_changed`（subscribe **能收**）+ 扩展层 `thinking_level_select`（subscribe **收不到**）。
->
-> 所以监听思考等级变化用 `thinking_level_changed`（subscribe 可用），监听模型切换必须写成扩展走 `pi.on("model_select", ...)`。千万别把 `thinking_level_select` 写进 subscribe——它和 `thinking_level_changed` 只差一个词，却是静默失败陷阱。
-
-> 需要"agent 真正结束"信号时，订阅 **`agent_settled`** 替代 `agent_end`——后者在 retry/compaction/queue 场景下会提前或多次触发，前者确保所有自动行为处理完才 emit，且两层都派发。
-
-> 扩展层 `pi.on` 的完整事件分类与生命周期 → [04-events.md](04-events.md)
-
-### steer()
+| 成员 | 签名摘要 | 行为 |
+|---|---|---|
+| `setModel` | `(model, { persist? }) => Promise<void>` | 先 `checkAuth`，没有凭据抛 `No API key for <provider>/<model>`；成功则写 `model_change` 条目、按新模型重算推理档位、派发扩展 `model_select`。`persist` 才写全局默认 |
+| `cycleModel` | `(direction?: "forward" \| "backward", { persist? }) => Promise<ModelCycleResult \| undefined>` | 有 scoped models 时在其中循环，否则在所有可用模型里循环；只有一个可用时返回 `undefined` |
+| `setThinkingLevel` | `(level, { persist? }) => void` | 按 `getAvailableThinkingLevels()` 截断（例如不支持推理的模型得到 `"off"`），只在值真正变化时写 `thinking_level_change` 并派发 `thinking_level_changed`（载荷只有 `level`）/ 扩展 `thinking_level_select`（带 `previousLevel`）；值没变时三者都不发生（测试 `setThinkingLevel dispatches thinking_level_changed and thinking_level_select only when the level changes`） |
+| `cycleThinkingLevel` | `({ persist? }) => ThinkingLevel \| undefined` | 模型不支持推理时返回 `undefined` |
+| `getAvailableThinkingLevels()` | `ThinkingLevel[]` | 当前模型可用的档位 |
+| `supportsThinking()` | `boolean` | 当前模型是否支持推理 |
 
 ```ts
-session.steer(text: string, images?: ImageContent[]): Promise<void>
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+
+declare const session: AgentSession;
+declare const model: Model<Api>;
+
+await session.setModel(model);
+session.setThinkingLevel("high");
+console.log(session.thinkingLevel, session.getAvailableThinkingLevels());
+
+// 未知或隐藏的工具名会被静默忽略；改动从下一个回合开始生效。
+session.setActiveToolsByName(["read", "my_tool"]);
+console.log(session.getActiveToolNames(), session.getCallableToolNames());
 ```
 
-**入队**一条控制消息到会话队列。不会打断当前流程，在下个 `turn` 开始前被消费。
+## 工具
 
-```ts
-session.steer("记得先写单元测试再重构");
-```
+| 成员 | 签名摘要 | 行为 |
+|---|---|---|
+| `getActiveToolNames()` | `string[]` | 声明给模型的工具（`agent.state.tools`） |
+| `getCallableToolNames()` | `string[]` | 可被 `ctx.executeTool()` 调用的工具：激活的 `direct` + 所有 `codemode` / `deferred`（后者不在 active 里，测试 `exposure decides what is declared, callable and reachable at all`） |
+| `getAllTools()` | `ToolInfo[]` | 注册表里全部工具，含描述、参数 schema、exposure、来源 |
+| `getToolDefinition(name)` | `ToolDefinition \| undefined` | 单个定义 |
+| `setActiveToolsByName(names)` | `void` | 只接受注册表里的名字，未知/隐藏名忽略；重建系统提示词，下一回合生效（测试 `setActiveTools inside a tool call rebuilds the next request's system prompt tools section`；请求里的声明随之变化，测试 `setActiveToolsByName changes the next request; callable tools include codemode ones`；未知名被忽略，测试 `setActiveToolsByName() changes the active tools and ignores unknown names`、`setActiveToolsByName ignores hidden names and can activate a codemode tool`） |
 
-> 注意：steer() 只是入队，不打断当前流程。如果 agent loop 已结束，steer 的消息不会生效。
+注册与运行时增减的完整做法见 [D01](../scenarios/D01-custom-tool.md)、[D02](../scenarios/D02-dynamic-tools.md)。
 
-### followUp()
+## 压缩、Bash、导航与导出
 
-```ts
-session.followUp(text: string, images?: ImageContent[]): Promise<void>
-```
+| 成员 | 签名摘要 | 行为 |
+|---|---|---|
+| `compact(customInstructions?)` | `Promise<CompactionResult>` | 手动压缩。先中止当前运行；`session_before_compact` 可取消或给自定义结果；手动压缩不重试、不续跑被打断的回合 |
+| `abortCompaction()` / `abortBranchSummary()` | `void` | 取消进行中的压缩 / 分支摘要 |
+| `setAutoCompactionEnabled(enabled)` | `void` | 切换自动压缩；触发条件与自定义策略见 [G02](../scenarios/G02-custom-compaction.md) |
+| `executeBash(command, onChunk?, { excludeFromContext?, id?, operations? })` | `Promise<BashResult>` | 执行命令并把结果加入上下文与会话；订阅侧收到 `bash_execution_update`；`excludeFromContext` 对应 CLI 的 `!!` |
+| `recordBashResult(command, result, { excludeFromContext? })` | `void` | 扩展自己执行 bash 时，用它把结果写进历史 |
+| `abortBash()` | `void` | 取消正在执行的 bash |
+| `isBashRunning` / `hasPendingBashMessages` | `boolean` | bash 运行中 / 有待刷入历史的 bash 结果 |
+| `setSessionName(name)` | `void` | 设置显示名，派发 `session_info_changed` |
+| `navigateTree(targetId, { summarize?, customInstructions?, replaceInstructions?, label? })` | `Promise<{ editorText?; cancelled; aborted?; summaryEntry? }>` | 在**同一文件**里移动叶子；不同于 runtime 的 `fork()` |
+| `getUserMessagesForForking()` | `Array<{ entryId; text }>` | 供分叉选择器使用的用户消息 |
+| `exportToHtml(outputPath?, { themeName? })` | `Promise<string>` | 导出 HTML，返回路径 |
+| `exportToJsonl(outputPath?)` | `string` | 写会话头 + 当前分支全部条目（测试 `exportToJsonl writes the header and the current branch entries`）；省略路径时在**宿主进程的** `process.cwd()` 生成 `session-<ISO 时间戳>.jsonl`，不是会话的 cwd，也不是 agentDir（测试 `exportToJsonl without a path writes a timestamped file into the host process cwd, not the session cwd`） |
+| `summarizeForBugReport({ hint?, signal })` | `Promise<string>` | 让当前模型描述出错经过，用于 bug 报告 |
+| `createReplacedSessionContext()` | `ReplacedSessionContext` | runtime 的 `withSession` 回调用它构造新上下文 |
+| `hasExtensionHandlers(eventType)` | `boolean` | 某个扩展事件是否有处理器 |
 
-`steer()` 的姊妹方法。入队到 **follow-up 队列**（而非 steering 队列），只在 agent 无更多工具调用/steering 消息时消费。两者都会触发 `queue_update` 事件。
+## 扩展绑定与重载
 
-**steer vs followUp 的差异**：
+| 成员 | 签名摘要 | 行为 |
+|---|---|---|
+| `bindExtensions(bindings)` | `Promise<void>` | `bindings`: `uiContext?`、`mode?`（默认 `"print"`）、`commandContextActions?`、`abortHandler?`、`shutdownHandler?`、`onError?`。派发 `session_start`（用创建时的 `sessionStartEvent`）与 `resources_discover`；不 reload loader。传 `undefined` 不会清除之前的值 |
+| `reload({ beforeSessionStart? })` | `Promise<void>` | 运行中或压缩中调用会抛 `Wait for the current response to finish before reloading.`；否则派发 `session_shutdown("reload")`、作废旧扩展上下文、reload 设置与资源，并在已绑定时重新派发 `session_start("reload")` |
 
-| 维度 | `steer()` | `followUp()` |
-|------|----------|-------------|
-| 队列 | steering | followUp |
-| 消费时机 | 下个 turn 开始前 | agent 无更多工具调用/steering 时 |
-| 适用场景 | 修正当前对话方向（中断语义） | 排队跟进任务（非中断语义） |
-| 排空模式控制 | `steeringMode` / `setSteeringMode` | `followUpMode` / `setFollowUpMode`（对称 API） |
+## 关键规则
 
-> 排空模式 API：两个队列都支持自定义排空行为，签名对称。默认排空模式详见源码。
+- **唯一会启动运行的入口是 `prompt()`（以及转调它的 `sendUserMessage` / `sendCustomMessage({ triggerTurn: true })`）**。`steer` / `followUp` 只排队，不在空闲时启动新一轮。原因见各方法注释。
+- **完成信号是 `agent_settled`**。`prompt()` resolve 只在它确实发起了运行时才算，而且更晚；`message_end` 只表示一条消息完成，`agent_end` 之后还可能重试或处理排队消息，见 [04](04-events.md)。
+- **模型错误是一条消息，不是异常**。调用方必须检查最后一条 assistant 的 `stopReason` 与 `errorMessage`，否则会把失败当成功落库。
+- **工具改动下一回合才生效**。`setActiveToolsByName()` 更新 `agent.state.tools` 并重建提示词，正在进行的请求不会变。
+- **active 与 callable 是两个集合**。`codemode` / `deferred` 工具不声明给模型，但 `ctx.executeTool()` 能调用；按 active 判断“工具存不存在”会误判。
+- **`dispose()` 不通知扩展**。它中止、断开、移除监听，不派发 `session_shutdown`；资源清理要么在 `dispose()` 前手动派发，要么交给 `AgentSessionRuntime.dispose()`（见 [03](03-agent-session-runtime.md)）。
+- **会话历史以 `SessionManager` 为准**。直接改 `agent.state.messages` 只影响内存视图，下一次请求会按 manager 的投影重建。
 
-### abort()
+## 踩坑
 
-```ts
-session.abort(): Promise<void>
-```
+| 症状 | 根因 | 解法 |
+|---|---|---|
+| 运行中调用 `prompt()` 直接 reject | 没传 `streamingBehavior`，pi 不替你猜 | 传 `{ streamingBehavior: "steer" }` 或 `"followUp"`，或先 `abort()` |
+| `reload()` 抛 `Wait for the current response to finish before reloading.`（或 `Wait for compaction to finish before reloading.`） | 运行或手动压缩尚未结束 | `await session.abort()` 或 `await waitForIdle()` 后再 reload；reload 期间让宿主入口暂停接收该会话的 prompt——它不是互斥锁（[A06](../scenarios/A06-load-extensions.md)） |
+| `setModel()` 抛 "No API key for provider/model" | 模型在目录里不等于有凭据 | 先 `setRuntimeApiKey` / 配置凭据，或检查 `hasConfiguredAuth` |
+| 设了 `xhigh`，读回来却是 `off` / `high` | `setThinkingLevel()` 按模型能力静默截断 | 用 `getAvailableThinkingLevels()` 先看可用档位，别拿请求值当结果 |
+| `dispose()` 后进程不退出、扩展定时器还在 | `dispose()` 不派发 `session_shutdown` | dispose 前手动 `extensionRunner.emit({ ... reason: "quit" })`，或改用 runtime |
+| `getActiveToolNames()` 里没有刚注册的 codemode 工具 | 它不是 active，只是 callable | 看 `getCallableToolNames()`；要声明给模型需设为 active |
+| `setActiveToolsByName(["typo"])` 没有报错也没变化 | 未知名字被静默忽略 | 用 `getToolDefinition()` / `getAllTools()` 先核对名字 |
+| `message_end` 里读叶子 id 总是上一条 | 事件先于 `appendMessage` 派发 | 在 `agent_settled` 后读，或用 `getEntries()` 增量 |
+| 改了 `session.agent.state.messages`，下一轮模型没看到 | 持久上下文由 `SessionManager` 投影重建 | 用 `SessionManager` 的方法或新建会话 |
+| `await prompt("/cmd")` 返回后运行还在继续 | 命令里 `sendMessage(..., { triggerTurn: true })` 发起的运行不被等待 | 用 `agent_settled` 作完成信号，见 [E02](../scenarios/E02-extension-basics.md) |
 
-立即中止当前 Agent 操作（LLM 调用或工具执行）。**注意：`abort()` 会 `await waitForIdle()`——即 resolve 时 agent 已完全停止**（源码 JSDoc："Abort current operation and wait for agent to become idle"），调用后无需手动等待即可安全操作 state。
+## 相关
 
-```ts
-session.abort();
-```
-
-### setModel()
-
-```ts
-session.setModel(model: Model<any>): Promise<void>
-```
-
-运行时切换模型。
-
-```ts
-session.setModel(getModel("openai", "gpt-5"));
-```
-
-> ⚠️ **`model_select` 是扩展层独有事件，`session.subscribe` 收不到**。
-> `setModel()` 会经扩展 runner 派发 `model_select`（含 `model / previousModel / source`），但该事件**不在 `AgentSessionEvent` 中**——subscribe 监听器里写 `event.type === "model_select"` 永远不会命中（静默失败）。需要监听模型切换的话，必须写成扩展走 `pi.on("model_select", ...)`。
-
-### dispose()
-
-```ts
-session.dispose(): void
-```
-
-释放会话资源（关闭文件描述符、停止监听器等）。**必须调用。**
-
-```ts
-try {
-  const { session } = await createAgentSession();
-  await session.prompt("hello");
-} finally {
-  session.dispose();
-}
-```
-
-### bindExtensions()
-
-```ts
-await session.bindExtensions(bindings: ExtensionBindings): Promise<void>
-```
-
-绑定扩展到 session（异步）。通常由 createAgentSession 内部调用，手动使用 `AgentSessionRuntime` 时需要显式调用。
-
-## 属性
-
-| 属性 | 类型 | 说明 |
-|------|------|------|
-| `session.state` | `AgentState` | 当前会话状态（来自 `@earendil-works/pi-agent-core`） |
-| `session.sessionId` | `string` | 会话唯一 ID |
-| `session.sessionFile` | `string \| undefined` | 会话持久化文件路径 |
-
-### AgentState 字段（pi-agent-core/dist/types）
-
-```ts
-interface AgentState {
-  systemPrompt: string;                  // 每次请求发送的系统提示词
-  model: Model<any>;                     // 当前模型（不可为 undefined）
-  thinkingLevel: ThinkingLevel;          // 推理深度："off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"
-  tools: AgentTool<any>[];               // 可用工具数组（赋值会拷贝顶层）
-  messages: AgentMessage[];              // 对话历史（赋值会拷贝顶层）
-  readonly isStreaming: boolean;         // 是否正在处理 prompt/continuation（持续到 agent_end 监听器结束）。⚠️ 此为 agent-core 层信号，在 subscribe 监听器内读此值恒为 true；判断 agent 是否完全结束用 session.isStreaming（持续到 agent_settled）或订阅 agent_settled
-  readonly streamingMessage?: AgentMessage;  // 当前流式响应的局部助手消息
-  readonly pendingToolCalls: ReadonlySet<string>;  // 正在执行的工具调用 ID
-  readonly errorMessage?: string;        // 最近一次失败/中止的错误信息
-}
-```
-
-> 注意：`model` 在类型层面是 `Model<any>`（非 undefined），但 **运行时可能为空**——`session.model` getter 的实际签名是 `Model<any> | undefined`。`createAgentSession()` 不会校验模型是否存在；真正调用 `session.prompt()` 时，若 `!this.model` 会 **throw** `formatNoModelSelectedMessage()`。所以**第一次 prompt 前必须确保已设置模型**（通过配置 Provider 或 `session.setModel()`）。
-
-## 生命周期
-
-```
-createAgentSession()
-  ↓
-session.subscribe()       ← 订阅事件流
-  ↓
-session.prompt("hi")      ← 第一次对话
-  ↓  (Agent 循环中...)
-  ↓  可能：session.steer()   ← 注入消息
-  ↓  可能：session.abort()   ← 中断
-  ↓  可能：session.setModel() ← 换模型
-  ↓
-session.prompt("more")    ← 继续对话
-  ↓
-session.dispose()         ← 释放（必须）
-```
-
-## 关键细节
-
-- `subscribe()` 可以在 `prompt()` 前或后调用
-- `steer()` 只是**入队**，效果在下个 turn 开始时才体现
-- `state.messages` 在 `agent_end` 事件后才更新完全
-- 如果 agent loop 已完成，`steer()` + `prompt()` 才会触发新 turn
-
-## 其他公开方法（按需查源码）
-
-上面只列了最常用的 8 个方法。`AgentSession` 还有以下公开成员，一般场景用不到，需要时直接查 `agent-session.ts`：
-
-| 方法/getter | 一句话说明 |
-|------------|------------|
-| `cycleModel(direction?)` | 在 `--models` 列表或全部已配置模型中循环切换 |
-| `setThinkingLevel(level)` | 设置推理深度（同步） |
-| `compact(customInstructions?)` | 手动触发上下文压缩（⚠️ 内部第一行 `await this.abort()`，即调用时会先中止正在运行的 agent 操作） |
-| `reload(options?)` | 重载会话（用于扩展 hot-reload、会话替换后刷新上下文） |
-| `executeBash(command, ...)` | 在会话 cwd 下执行 bash 命令（默认入消息历史，`excludeFromContext: true` 时排除出 LLM 上下文） |
-| `getSessionStats()` | 返回 `SessionStats`（消息/token/cost 统计） |
-| `get modelRuntime()` | 访问 `ModelRuntime`（替代 `modelRegistry`，含认证 + 模型发现） |
-| `get model` / `thinkingLevel` | state 的快捷 getter（注意 `model` 运行时可能为 `undefined`） |
-| `get isStreaming` | 返回 `_isAgentRunActive`（非 `state.isStreaming`；持续到 `agent_settled` 而非 `agent_end`） |
-| `sendCustomMessage(message, options?)` | 发送自定义类型消息（扩展场景常用） |
-| `sendUserMessage(content, options?)` | 发送用户消息（扩展中常用的 prompt 替代 API） |
-| `clearQueue()` | 清空 steer/followUp 队列 |
-| `waitForIdle()` | 等待 agent 空闲（retry/compaction/queue 全部处理完） |
-| `getContextUsage()` | 返回上下文使用情况（token 占用等） |
-| `navigateTree(...)` | 会话树导航（分叉/回溯） |
-
-> 上表只列高频成员。完整公开成员清单（含 `setSessionName` / `getActiveToolNames` / `abortBash` / `abortCompaction` / `abortRetry` / `recordBashResult` / `exportToHtml` / `exportToJsonl` / `getLastAssistantText` / `hasExtensionHandlers` / `cycleThinkingLevel` / `getAvailableThinkingLevels` / `supportsThinking` / `setScopedModels` 等约 60+ 成员）见 `agent-session.ts` class `AgentSession`。
-
-> 切换会话 / 分叉 / 重启等运行时操作不在 `AgentSession` 本身，而在 `AgentSessionRuntime` —— 详见 [03-agent-session-runtime.md](03-agent-session-runtime.md)。
+- 组装与默认值：[01](01-create-agent-session.md) ｜ 会话替换与重绑定：[03](03-agent-session-runtime.md)
+- 事件全集与时序：[04](04-events.md) ｜ 流式桥接：[E06](../scenarios/E06-streaming-events.md)
+- 中止、插话、队列的完整做法：[F04](../scenarios/F04-abort-session.md)、[F05](../scenarios/F05-steer-session.md)
+- 运行时工具增减：[D02](../scenarios/D02-dynamic-tools.md) ｜ 压缩策略：[G02](../scenarios/G02-custom-compaction.md)
+- 会话持久化与恢复：[F01](../scenarios/F01-session-persistence.md)

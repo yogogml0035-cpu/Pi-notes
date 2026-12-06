@@ -4,7 +4,7 @@
 
 | Skill | 用途 |
 |---|---|
-| [dg-piagent](./dg-piagent/) | Pi-Agent SDK（[@earendil-works/pi-coding-agent](https://github.com/earendil-works/pi)）开发助手：创建 agent、自定义工具、编写扩展、事件系统、会话管理、企业内网接口接入评估。API 核对到 v0.83.0 |
+| [dg-piagent](./dg-piagent/) | pi SDK（[@earendil-works/pi-coding-agent](https://github.com/earendil-works/pi)）二次开发指导：起步检查清单、自定义工具、扩展与事件、会话管理、服务端接入、安全与隔离、踩坑索引，附带离线验证套件。API 核对到 v1.8.0 |
 
 ## 怎么安装
 
