@@ -42,5 +42,5 @@ export default async function* accounting(source) {
     else if (test.skip) record.skipped.push({ name: test.name, reason: typeof test.skip === "string" ? test.skip : "" });
     files.set(test.file, record);
   }
-  yield `DG_PIAGENT_ACCOUNTING ${JSON.stringify({ summary, files: [...files] })}\n`;
+  yield `PI_AGENT_DEV_ACCOUNTING ${JSON.stringify({ summary, files: [...files] })}\n`;
 }

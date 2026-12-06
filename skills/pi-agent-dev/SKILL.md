@@ -1,5 +1,5 @@
 ---
-name: dg-piagent
+name: pi-agent-dev
 description: |
   Use when building or changing software that embeds the pi coding-agent SDK (@earendil-works/pi-coding-agent,
   pi-agent-core, pi-ai) in its own Node/Bun process — 基于 pi 做二次开发：服务端或桌面端接入、自定义工具、

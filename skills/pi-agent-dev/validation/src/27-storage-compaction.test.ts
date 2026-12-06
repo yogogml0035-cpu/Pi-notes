@@ -83,7 +83,7 @@ test("a prompt stores its user text as a text block array", async () => {
 });
 
 test("opening a session whose final JSONL line is truncated drops that entry without an error", () => {
-  const dir = tempDir("dg-piagent-truncated-");
+  const dir = tempDir("pi-agent-dev-truncated-");
   try {
     const entries = threeUserMessages(dir);
     const path = join(dir, "truncated.jsonl");
@@ -99,7 +99,7 @@ test("opening a session whose final JSONL line is truncated drops that entry wit
 });
 
 test("a corrupt middle line in a session file orphans later entries in the projection", () => {
-  const dir = tempDir("dg-piagent-corrupt-");
+  const dir = tempDir("pi-agent-dev-corrupt-");
   try {
     const entries = threeUserMessages(dir);
     const lines = entries.map((entry) => JSON.stringify(entry));
@@ -120,7 +120,7 @@ test("a corrupt middle line in a session file orphans later entries in the proje
 });
 
 test("a session file with an invalid header throws instead of opening partially", () => {
-  const dir = tempDir("dg-piagent-bad-header-");
+  const dir = tempDir("pi-agent-dev-bad-header-");
   try {
     const entries = threeUserMessages(dir);
     const header = entries[0]!;
@@ -133,7 +133,7 @@ test("a session file with an invalid header throws instead of opening partially"
 });
 
 test("SessionManager.inMemory accepts entries with a dangling parentId and projects only the reachable suffix", () => {
-  const dir = tempDir("dg-piagent-dangling-");
+  const dir = tempDir("pi-agent-dev-dangling-");
   try {
     const entries = threeUserMessages(dir);
     const withoutMiddle = [entries[0]!, entries[1]!, entries[3]!];
@@ -309,8 +309,8 @@ test("session ids must start and end with an alphanumeric character", () => {
 
 test("SessionManager.create without sessionDir derives the default directory from PI_CODING_AGENT_DIR", () => {
   const previous = process.env.PI_CODING_AGENT_DIR;
-  const agentDir = tempDir("dg-piagent-env-agent-");
-  const cwd = tempDir("dg-piagent-env-cwd-");
+  const agentDir = tempDir("pi-agent-dev-env-agent-");
+  const cwd = tempDir("pi-agent-dev-env-cwd-");
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
     const manager = SessionManager.create(cwd);

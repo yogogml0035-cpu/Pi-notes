@@ -27,7 +27,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createHarness, type Harness } from "./kit.ts";
 
-function tempDir(prefix = "dg-piagent-runtime-"): string {
+function tempDir(prefix = "pi-agent-dev-runtime-"): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
@@ -418,7 +418,7 @@ test("the built-in read tool resolves relative paths against the session cwd", a
 });
 
 test("built-in read and write accept absolute paths outside the session cwd", async () => {
-  const outside = tempDir("dg-piagent-outside-");
+  const outside = tempDir("pi-agent-dev-outside-");
   const readable = join(outside, "secret.txt");
   const writable = join(outside, "nested", "written.txt");
   writeFileSync(readable, "outside the cwd");

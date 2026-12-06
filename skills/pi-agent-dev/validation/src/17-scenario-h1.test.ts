@@ -51,7 +51,7 @@ interface ManualSession {
  * every component is constructed here and the resource loader is a plain object.
  */
 async function createManualSession(options: { activeTools?: string[] } = {}): Promise<ManualSession> {
-  const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h1-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h1-"));
   const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
   const faux = fauxProvider();
   modelRuntime.registerNativeProvider(faux.provider);
@@ -177,7 +177,7 @@ async function createGatewaySession(options: {
   tools?: string[];
   settings?: InMemorySettings;
 }): Promise<{ dir: string; modelRuntime: ModelRuntime; session: AgentSession; settingsManager: SettingsManager }> {
-  const dir = mkdtempSync(join(tmpdir(), "dg-piagent-gateway-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-gateway-"));
   const modelRuntime = options.modelRuntime;
   const settingsManager = SettingsManager.inMemory(
     { retry: { enabled: false, provider: { maxRetries: 0, maxRetryDelayMs: 0 } }, ...options.settings },
@@ -282,7 +282,7 @@ test("a provider registered with api openai-completions streams from a local gat
     ]);
   });
   try {
-    const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h2-"));
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h2-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
     modelRuntime.registerProvider("acme", {
       name: "Acme",
@@ -342,7 +342,7 @@ test("a native Provider built with createProvider and the built-in completions a
   const previous = process.env.ACME_GATEWAY_KEY;
   process.env.ACME_GATEWAY_KEY = "native-key";
   try {
-    const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h2n-"));
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h2n-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
     // A native Provider needs complete Model records: provider, api and baseUrl are not filled in for you.
     const provider = createProvider({
@@ -389,7 +389,7 @@ test("a native Provider built with createProvider and the built-in completions a
 });
 
 test("registering custom models without a baseUrl throws at registration", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h2b-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h2b-"));
   const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
   assert.throws(
     () =>
@@ -406,7 +406,7 @@ test("an unreachable gateway produces an error assistant message instead of thro
   const gateway = await startGateway((_request, response) => writeSse(response, []));
   const baseUrl = gateway.baseUrl;
   await gateway.close();
-  const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h2e-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h2e-"));
   const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
   modelRuntime.registerProvider("acme", {
     baseUrl,
@@ -436,7 +436,7 @@ test("a gateway that omits finish_reason errors unless compat.supportsFinishReas
     writeSse(response, [chatChunk({ role: "assistant", content: "partial" }, null), "[DONE]"]);
   });
   try {
-    const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h7f-"));
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h7f-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
     modelRuntime.registerProvider("acme", {
       baseUrl: gateway.baseUrl,
@@ -495,7 +495,7 @@ test("tool calls streamed as chat-completions deltas execute over a compatible g
     }
   });
   try {
-    const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h7t-"));
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h7t-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
     modelRuntime.registerProvider("acme", {
       baseUrl: gateway.baseUrl,
@@ -537,7 +537,7 @@ test("error bodies become stopReason error, and only recognized overflow wording
     response.end(JSON.stringify({ error: { message: messages[model] ?? "bad request" } }));
   });
   try {
-    const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h7o-"));
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h7o-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
     modelRuntime.registerProvider("acme", {
       baseUrl: gateway.baseUrl,
@@ -582,7 +582,7 @@ test("summarization's completeSimple still calls the streaming endpoint", async 
     writeSse(response, [chatChunk({ role: "assistant", content: "summary text" }, "stop", { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 })]);
   });
   try {
-    const dir = mkdtempSync(join(tmpdir(), "dg-piagent-h7s-"));
+    const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-h7s-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null });
     modelRuntime.registerProvider("acme", {
       baseUrl: gateway.baseUrl,

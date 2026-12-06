@@ -17,7 +17,7 @@ import {
 import { createHarness } from "./kit.ts";
 
 function makeDirs(): { cwd: string; agentDir: string } {
-  const root = mkdtempSync(join(tmpdir(), "dg-piagent-extloader-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-agent-dev-extloader-"));
   const cwd = join(root, "project");
   const agentDir = join(root, "agent");
   mkdirSync(cwd, { recursive: true });

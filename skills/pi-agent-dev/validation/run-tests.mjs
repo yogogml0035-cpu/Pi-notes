@@ -80,7 +80,7 @@ if (empty.length > 0) {
   process.exit(1);
 }
 
-const sandboxHome = mkdtempSync(join(tmpdir(), "dg-piagent-sandbox-home-"));
+const sandboxHome = mkdtempSync(join(tmpdir(), "pi-agent-dev-sandbox-home-"));
 /** A path as the file system spells it, so that a path through a symbolic link and the link itself compare equal. */
 const realpathOf = (path) => (existsSync(path) ? realpathSync(path) : resolve(path));
 // Every entry below `path`, directories included; a symbolic link is named together with its target.
@@ -140,7 +140,7 @@ try {
     console.error(`\nThe test process was killed (${result.signal}): a test left something running that never settled.`);
   }
 
-  const MARK = "DG_PIAGENT_ACCOUNTING ";
+  const MARK = "PI_AGENT_DEV_ACCOUNTING ";
   const reported = (result.stderr ?? "").split("\n").findLast((line) => line.startsWith(MARK));
   // Whatever else the test runner printed on stderr is the reader's to see (a file it could not run, a warning).
   for (const line of (result.stderr ?? "").split("\n")) if (line !== "" && !line.startsWith(MARK)) console.error(line);
@@ -207,7 +207,7 @@ try {
   // Only the two directories this run created go, and only where this run created them: a path that is empty or
   // somewhere else is named and left alone. (On 2026-12-05 a cleanup step in a shell command removed a home
   // directory, because the variable in it did not hold what the command's author meant it to.)
-  for (const [path, prefix] of [[sandboxHome, "dg-piagent-sandbox-home-"]]) {
+  for (const [path, prefix] of [[sandboxHome, "pi-agent-dev-sandbox-home-"]]) {
     if (typeof path === "string" && dirname(path) === resolve(tmpdir()) && basename(path).startsWith(prefix)) {
       rmSync(path, { recursive: true, force: true });
     } else {

@@ -170,7 +170,7 @@ const anchorsOf = (path) => {
 const lineOf = (text, index) => text.slice(0, index).split("\n").length;
 
 // ---- 1. collect code blocks ---------------------------------------------------------------------------------------------
-const workDir = mkdtempSync(join(tmpdir(), "dg-piagent-docs-"));
+const workDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-docs-"));
 symlinkSync(join(validationDir, "node_modules"), join(workDir, "node_modules"), "dir");
 writeFileSync(join(workDir, "package.json"), '{ "type": "module" }');
 writeFileSync(
@@ -466,7 +466,7 @@ const skill = readText(join(skillRoot, "SKILL.md"));
 const frontmatter = /^---\n([\s\S]*?)\n---/.exec(skill);
 if (!frontmatter) fail("SKILL.md: missing YAML frontmatter");
 else {
-  if (!/^name:\s*dg-piagent\s*$/m.test(frontmatter[1])) fail("SKILL.md: frontmatter name must be dg-piagent");
+  if (!/^name:\s*pi-agent-dev\s*$/m.test(frontmatter[1])) fail("SKILL.md: frontmatter name must be pi-agent-dev");
   if (!/^description:\s*\|?/m.test(frontmatter[1])) fail("SKILL.md: frontmatter is missing description");
   else if (!frontmatter[1].includes(`pi SDK ${baseline}`)) fail(`SKILL.md: frontmatter description must state the baseline as "pi SDK ${baseline}"`);
 }
@@ -474,10 +474,10 @@ if (!skill.includes(`版本基线 ${baseline}`)) fail(`SKILL.md: must declare "�
 
 // Only the directory this run made goes, and only where this run made it. (On 2026-12-05 a cleanup step in a shell
 // command removed a home directory, because the variable in it did not hold what the command's author meant it to.)
-if (typeof workDir === "string" && dirname(workDir) === resolve(tmpdir()) && basename(workDir).startsWith("dg-piagent-docs-")) {
+if (typeof workDir === "string" && dirname(workDir) === resolve(tmpdir()) && basename(workDir).startsWith("pi-agent-dev-docs-")) {
   rmSync(workDir, { recursive: true, force: true });
 } else {
-  fail(`the work directory ${JSON.stringify(workDir)} was not removed: it is not a dg-piagent-docs-* directory directly under the OS temporary directory`);
+  fail(`the work directory ${JSON.stringify(workDir)} was not removed: it is not a pi-agent-dev-docs-* directory directly under the OS temporary directory`);
 }
 
 console.log(

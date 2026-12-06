@@ -20,7 +20,7 @@ import {
 import { createHarness } from "./kit.ts";
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), "dg-piagent-b-"));
+  return mkdtempSync(join(tmpdir(), "pi-agent-dev-b-"));
 }
 
 function providerModels() {

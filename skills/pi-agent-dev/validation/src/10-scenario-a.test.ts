@@ -357,7 +357,7 @@ test("A04: a tools allowlist can activate non-default built-ins, and built-in fi
   const tools = await newSession(h, { tools: ["grep", "ls"] });
   assert.deepEqual([...tools.session.getActiveToolNames()].sort(), ["grep", "ls"]);
 
-  const outside = mkdtempSync(join(tmpdir(), "dg-piagent-outside-"));
+  const outside = mkdtempSync(join(tmpdir(), "pi-agent-dev-outside-"));
   const outsideFile = join(outside, "secret.txt");
   writeFileSync(outsideFile, "outside the cwd");
   const reader = await createHarness({ tools: ["read"] });
@@ -401,8 +401,8 @@ test("A05: cwd is the base for relative read and write paths", async () => {
 
 test("A05: project settings and project extensions are ignored unless the project is trusted", async () => {
   const h = await createHarness();
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-project-"));
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-agent-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-project-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-agent-"));
   mkdirSync(join(cwd, ".pi", "extensions"), { recursive: true });
   writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ defaultTools: ["read"] }));
   writeFileSync(
@@ -432,11 +432,11 @@ test("A05: project settings and project extensions are ignored unless the projec
 });
 
 test("A05: AGENTS.md in cwd is loaded even when the project is untrusted", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-ctx-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-ctx-"));
   writeFileSync(join(cwd, "AGENTS.md"), "# House rules\n- Be brief\n");
   const loader = new DefaultResourceLoader({
     cwd,
-    agentDir: mkdtempSync(join(tmpdir(), "dg-piagent-agent-")),
+    agentDir: mkdtempSync(join(tmpdir(), "pi-agent-dev-agent-")),
     settingsManager: SettingsManager.inMemory({}, { projectTrusted: false }),
     noExtensions: true,
     noSkills: true,
@@ -449,16 +449,16 @@ test("A05: AGENTS.md in cwd is loaded even when the project is untrusted", async
 });
 
 test("A05: an in-memory SessionManager records cwd in the session header", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-header-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-header-"));
   const manager = SessionManager.inMemory(cwd);
   assert.equal(manager.getHeader()?.cwd, cwd);
 });
 
 test("A05: PI_CODING_AGENT_DIR changes what getAgentDir() returns", () => {
   const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = "/tmp/dg-piagent-env-agent";
+  process.env.PI_CODING_AGENT_DIR = "/tmp/pi-agent-dev-env-agent";
   try {
-    assert.equal(getAgentDir(), "/tmp/dg-piagent-env-agent");
+    assert.equal(getAgentDir(), "/tmp/pi-agent-dev-env-agent");
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
@@ -466,7 +466,7 @@ test("A05: PI_CODING_AGENT_DIR changes what getAgentDir() returns", () => {
 });
 
 test("A06: extension files load from additionalExtensionPaths even with noExtensions", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-extfile-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-extfile-"));
   mkdirSync(join(cwd, "ext"), { recursive: true });
   const file = join(cwd, "ext", "hello.ts");
   writeFileSync(
@@ -490,7 +490,7 @@ test("A06: extension files load from additionalExtensionPaths even with noExtens
 });
 
 test("A06: an extension file must default-export one factory function", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-extbad-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-extbad-"));
   const file = join(cwd, "bad.ts");
   writeFileSync(file, "export default { not: 'a factory' };\n");
   const loader = new DefaultResourceLoader({
@@ -553,7 +553,7 @@ async function loaderWith(factories: InlineExtension[], harness: Harness): Promi
 
 test("A06: a builtin-marked factory loads only via builtin:<name>, and disabledBuiltinExtensions removes it", async () => {
   const { createCodemodeExtension } = await import("@earendil-works/pi-coding-agent");
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-builtin-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-builtin-"));
   const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
   const load = async (additionalExtensionPaths: string[], disabledBuiltinExtensions?: string[]) => {
     const loader = new DefaultResourceLoader({

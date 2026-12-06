@@ -99,8 +99,8 @@ export default function (pi: ExtensionAPI): void {
 }
 
 test("a local package declared in settings loads its extension, skill, and prompt on reload()", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-pkg-"));
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-pkg-cwd-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-pkg-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-pkg-cwd-"));
   const packageRoot = join(agentDir, "local-pkg");
   makeConventionalPackage(packageRoot);
 
@@ -130,8 +130,8 @@ test("a local package declared in settings loads its extension, skill, and promp
 });
 
 test("an extension inside a package resolves its own node_modules dependencies", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-dep-"));
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-dep-cwd-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-dep-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-dep-cwd-"));
   const packageRoot = join(agentDir, "manifest-pkg");
   makeManifestPackage(packageRoot);
 
@@ -161,8 +161,8 @@ test("an extension inside a package resolves its own node_modules dependencies",
 });
 
 test("a pi manifest that declares only extensions suppresses conventional skill discovery", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-manifest-"));
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-manifest-cwd-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-manifest-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-manifest-cwd-"));
   const packageRoot = join(agentDir, "manifest-only-pkg");
   makeManifestPackage(packageRoot);
   writeFile(
@@ -183,8 +183,8 @@ Say hello.
 });
 
 test("a missing local package source is skipped without an install warning", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-missing-"));
-  const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-missing-cwd-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-missing-"));
+  const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-missing-cwd-"));
   const settingsManager = SettingsManager.inMemory(
     { packages: [join(agentDir, "does-not-exist")] },
     { projectTrusted: false },
@@ -200,8 +200,8 @@ test("reload() attempts to install a missing npm package declared in settings", 
   const previousOffline = process.env.PI_OFFLINE;
   delete process.env.PI_OFFLINE;
   try {
-    const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-install-"));
-    const cwd = mkdtempSync(join(tmpdir(), "dg-piagent-install-cwd-"));
+    const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-install-"));
+    const cwd = mkdtempSync(join(tmpdir(), "pi-agent-dev-install-cwd-"));
     const logPath = join(agentDir, "fake-npm.log");
     const fakeNpm = join(agentDir, "fake-npm.cjs");
     writeFile(
@@ -231,7 +231,7 @@ process.exit(1);
 });
 
 test("DefaultPackageManager is exported for programmatic installs and updates", () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-manager-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-manager-"));
   const settingsManager = SettingsManager.inMemory({}, { projectTrusted: false });
   const manager = new DefaultPackageManager({ cwd: agentDir, agentDir, settingsManager });
   assert.deepEqual(manager.listConfiguredPackages(), []);
@@ -241,12 +241,12 @@ test("DefaultPackageManager is exported for programmatic installs and updates", 
 });
 
 test("bash inherits the host environment and exposes PI_* session variables", async () => {
-  process.env.DG_PIAGENT_SANDBOX_SECRET = "leaked-into-tool";
+  process.env.PI_AGENT_DEV_SANDBOX_SECRET = "leaked-into-tool";
   try {
     const h = await createHarness({ tools: ["bash"] });
     h.faux.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("bash", { command: `printf 'secret=%s model=%s session=%s\\n' "$DG_PIAGENT_SANDBOX_SECRET" "$PI_MODEL" "$PI_SESSION_ID"` }),
+        fauxToolCall("bash", { command: `printf 'secret=%s model=%s session=%s\\n' "$PI_AGENT_DEV_SANDBOX_SECRET" "$PI_MODEL" "$PI_SESSION_ID"` }),
       ]),
       fauxAssistantMessage("done"),
     ]);
@@ -257,12 +257,12 @@ test("bash inherits the host environment and exposes PI_* session variables", as
     assert.match(JSON.stringify(result.content), /session=[0-9a-f-]+/);
     h.session.dispose();
   } finally {
-    delete process.env.DG_PIAGENT_SANDBOX_SECRET;
+    delete process.env.PI_AGENT_DEV_SANDBOX_SECRET;
   }
 });
 
 test("a spawn hook can strip environment variables and session metadata from bash", async () => {
-  process.env.DG_PIAGENT_SANDBOX_SECRET = "must-not-leak";
+  process.env.PI_AGENT_DEV_SANDBOX_SECRET = "must-not-leak";
   try {
     const sandboxedBash: ExtensionFactory = (pi) => {
       pi.registerTool(
@@ -275,7 +275,7 @@ test("a spawn hook can strip environment variables and session metadata from bas
     const h = await createHarness({ factories: [sandboxedBash], tools: ["bash"] });
     h.faux.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("bash", { command: `printf 'secret=%s model=%s\\n' "\${DG_PIAGENT_SANDBOX_SECRET-<unset>}" "\${PI_MODEL-<unset>}"` }),
+        fauxToolCall("bash", { command: `printf 'secret=%s model=%s\\n' "\${PI_AGENT_DEV_SANDBOX_SECRET-<unset>}" "\${PI_MODEL-<unset>}"` }),
       ]),
       fauxAssistantMessage("done"),
     ]);
@@ -285,13 +285,13 @@ test("a spawn hook can strip environment variables and session metadata from bas
     assert.match(JSON.stringify(result.content), /model=<unset>/);
     h.session.dispose();
   } finally {
-    delete process.env.DG_PIAGENT_SANDBOX_SECRET;
+    delete process.env.PI_AGENT_DEV_SANDBOX_SECRET;
   }
 });
 
 test("an isolated session factory runs in its own temporary directory with only allowed tools", async () => {
   async function createIsolatedSession(): Promise<{ session: AgentSession; agentDir: string; loader: DefaultResourceLoader; faux: FauxProviderHandle }> {
-    const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-isolated-"));
+    const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-isolated-"));
     const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
     const faux = fauxProvider();
     modelRuntime.registerNativeProvider(faux.provider);

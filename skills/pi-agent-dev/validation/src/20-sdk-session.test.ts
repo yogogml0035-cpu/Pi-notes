@@ -84,7 +84,7 @@ test("createAgentSession reports no fallback message for an explicit model, and 
 });
 
 test("createAgentSession reports no fallback message when it selects a model on its own", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-automatic-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-automatic-"));
   try {
     const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
     const faux = fauxProvider({ provider: "faux-automatic", api: "faux-api" });
@@ -122,7 +122,7 @@ test("createAgentSession reports no fallback message when it selects a model on 
 });
 
 test("a resumed session whose recorded model is gone reports 'Could not restore model'; with no usable model that message is replaced by the no-models one", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-restore-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-restore-"));
   const earlier = () => {
     const manager = SessionManager.inMemory(agentDir);
     // A session counts as existing once it holds a message; the model is recorded in a model_change entry.
@@ -184,7 +184,7 @@ test("a resumed session whose recorded model is gone reports 'Could not restore 
 });
 
 test("createAgentSession does not reload a supplied resourceLoader; bindExtensions needs the loaded result", async () => {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-loader-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-loader-"));
   const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
   const faux = fauxProvider();
   modelRuntime.registerNativeProvider(faux.provider);
@@ -617,7 +617,7 @@ test("diagnostics are reported once through takeUnreportedDiagnostics()", async 
 
 test("createAgentSessionRuntime rejects a persisted session whose stored cwd is gone", async () => {
   const h = await createHarness();
-  const dir = mkdtempSync(join(tmpdir(), "dg-piagent-missing-cwd-"));
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-dev-missing-cwd-"));
   const file = join(dir, "session.jsonl");
   writeFileSync(
     file,

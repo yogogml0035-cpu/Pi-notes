@@ -32,19 +32,19 @@
 
 ### 🧩 Skill 应用 · 让你的 AI 助手秒懂 pi-agent
 
-**dg-piagent** 是与教程同步维护的 SDK 开发助手 skill（API 核对到 pi-coding-agent `v0.83.0`）。它从两个视角装订成册：**SDK 功能视角**可当官方文档查，**场景应用视角**可当学习手册翻。装进智能体后，写 pi-agent 代码不用再翻文档——**你只管提需求，AI 查 skill 完成开发**。
+**pi-agent-dev** 是与教程同步维护的 SDK 开发助手 skill（API 核对到 pi-coding-agent `v0.83.0`）。它从两个视角装订成册：**SDK 功能视角**可当官方文档查，**场景应用视角**可当学习手册翻。装进智能体后，写 pi-agent 代码不用再翻文档——**你只管提需求，AI 查 skill 完成开发**。
 
 **快速上手示例**（装好后对 AI 直接说人话）：
 
 | 你说 | AI 做 |
 |---|---|
-| "使用 dg-piagent skill，开发一个 DataAgent：web 应用、数据自己造、拦截危险 SQL" | 按需求匹配场景、查 SDK 用法，从零搭环境到跑通一步到位 |
-| "使用 dg-piagent skill，根据这份模型接口文档生成模型配置" | 判断内网模型能否接入 pi-agent（缺哪些参数、如何绕过），直接输出一份可用的模型配置文件 |
-| "使用 dg-piagent skill，帮我实现 XX 功能，没有设计思路" | 搜索社区同类扩展、自行解读源码，结合你的项目给出一套设计方案 |
+| "使用 pi-agent-dev skill，开发一个 DataAgent：web 应用、数据自己造、拦截危险 SQL" | 按需求匹配场景、查 SDK 用法，从零搭环境到跑通一步到位 |
+| "使用 pi-agent-dev skill，根据这份模型接口文档生成模型配置" | 判断内网模型能否接入 pi-agent（缺哪些参数、如何绕过），直接输出一份可用的模型配置文件 |
+| "使用 pi-agent-dev skill，帮我实现 XX 功能，没有设计思路" | 搜索社区同类扩展、自行解读源码，结合你的项目给出一套设计方案 |
 
 skill 里还沉淀了作者踩过的坑与最佳实践（比如工具报错时把原因和解决办法封装成结果交还模型自行纠错），AI 会照着这些经验做设计，比让它自己搜网上的零散文档靠谱。
 
-**怎么装**：下载 [skills/dg-piagent/](./skills/dg-piagent/) 文件夹，放进你所用智能体的 skills 目录即可——Claude Code / ZCode / Codex / pi 通用，无需其他配置，详见[安装说明](./skills/README.md)。
+**怎么装**：下载 [skills/pi-agent-dev/](./skills/pi-agent-dev/) 文件夹，放进你所用智能体的 skills 目录即可——Claude Code / ZCode / Codex / pi 通用，无需其他配置，详见[安装说明](./skills/README.md)。
 
 > 🗺️ 全部章节目录与推荐阅读路径（先实战上手、再源码精读），见 [Pi-Agent 教程 README](./pi-agent/README.md)。
 

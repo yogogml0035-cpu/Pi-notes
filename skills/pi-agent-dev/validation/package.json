@@ -1,8 +1,8 @@
 {
-  "name": "dg-piagent-validation",
+  "name": "pi-agent-dev-validation",
   "private": true,
   "type": "module",
-  "description": "Offline behavior checks that back the claims in the dg-piagent skill (the pi SDK version pinned below, faux provider, no network beyond loopback gateways).",
+  "description": "Offline behavior checks that back the claims in the pi-agent-dev skill (the pi SDK version pinned below, faux provider, no network beyond loopback gateways).",
   "scripts": {
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "node run-tests.mjs",

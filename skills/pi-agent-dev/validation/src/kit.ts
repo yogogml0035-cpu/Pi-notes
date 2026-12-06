@@ -65,7 +65,7 @@ export interface Harness {
 }
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
-  const agentDir = mkdtempSync(join(tmpdir(), "dg-piagent-"));
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-agent-dev-"));
   const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null });
   const faux = fauxProvider(options.faux);
   modelRuntime.registerNativeProvider(faux.provider);

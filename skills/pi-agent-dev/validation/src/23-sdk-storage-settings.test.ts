@@ -38,7 +38,7 @@ test("SessionManager.inMemory starts a fresh session with a header and no file",
 });
 
 test("a persistent session file is written only once a user or assistant message exists", () => {
-  const cwd = tempDir("dg-piagent-session-");
+  const cwd = tempDir("pi-agent-dev-session-");
   const sessionDir = join(cwd, "sessions");
   const manager = SessionManager.create(cwd, sessionDir, { id: "store-test-1" });
   assert.equal(manager.isPersisted(), true);
@@ -63,7 +63,7 @@ test("a persistent session file is written only once a user or assistant message
 });
 
 test("appendMessage chains entries and branch() creates a sibling without deleting history", () => {
-  const manager = SessionManager.inMemory(tempDir("dg-piagent-branch-"));
+  const manager = SessionManager.inMemory(tempDir("pi-agent-dev-branch-"));
   const first = manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
   const answer = manager.appendMessage({ role: "user", content: "answer", timestamp: Date.now() });
   assert.equal(manager.getEntry(answer)?.parentId, first);
@@ -85,7 +85,7 @@ test("appendMessage chains entries and branch() creates a sibling without deleti
 });
 
 test("resetLeaf() starts a new root that getTree() reports as a second tree root", () => {
-  const manager = SessionManager.inMemory(tempDir("dg-piagent-roots-"));
+  const manager = SessionManager.inMemory(tempDir("pi-agent-dev-roots-"));
   const first = manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
   manager.resetLeaf();
   const root = manager.appendMessage({ role: "user", content: "another root", timestamp: Date.now() });
@@ -95,7 +95,7 @@ test("resetLeaf() starts a new root that getTree() reports as a second tree root
 });
 
 test("labels and session_info are tree entries; labels resolve to the latest value", () => {
-  const manager = SessionManager.inMemory(tempDir("dg-piagent-labels-"));
+  const manager = SessionManager.inMemory(tempDir("pi-agent-dev-labels-"));
   const target = manager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
   manager.appendLabelChange(target, "checkpoint");
   assert.equal(manager.getLabel(target), "checkpoint");
@@ -106,7 +106,7 @@ test("labels and session_info are tree entries; labels resolve to the latest val
 });
 
 test("buildSessionContext applies context edits and replaces summarized entries with a compaction summary", () => {
-  const manager = SessionManager.inMemory(tempDir("dg-piagent-context-"));
+  const manager = SessionManager.inMemory(tempDir("pi-agent-dev-context-"));
   const first = manager.appendMessage({ role: "user", content: "one", timestamp: Date.now() });
   const second = manager.appendMessage({ role: "user", content: "two", timestamp: Date.now() });
   assert.deepEqual(manager.buildSessionContext().messages.map((message) => message.role), ["user", "user"]);
@@ -124,7 +124,7 @@ test("buildSessionContext applies context edits and replaces summarized entries 
 });
 
 test("buildSessionContext reports the latest model_change and thinking_level_change on the branch", () => {
-  const manager = SessionManager.inMemory(tempDir("dg-piagent-settings-"));
+  const manager = SessionManager.inMemory(tempDir("pi-agent-dev-settings-"));
   manager.appendModelChange("faux", "faux-model");
   manager.appendThinkingLevelChange("high");
   manager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
@@ -135,7 +135,7 @@ test("buildSessionContext reports the latest model_change and thinking_level_cha
 });
 
 test("open(), forkFrom(), findById() and list() share the JSONL header contract", async () => {
-  const sourceCwd = tempDir("dg-piagent-source-");
+  const sourceCwd = tempDir("pi-agent-dev-source-");
   const sourceDir = join(sourceCwd, "sessions");
   const manager = SessionManager.create(sourceCwd, sourceDir, { id: "source-session" });
   manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
@@ -148,7 +148,7 @@ test("open(), forkFrom(), findById() and list() share the JSONL header contract"
   assert.equal(opened.getEntryCount(), 2);
   assert.equal(opened.getHeader()?.parentSession, undefined);
 
-  const targetCwd = tempDir("dg-piagent-target-");
+  const targetCwd = tempDir("pi-agent-dev-target-");
   const targetDir = join(targetCwd, "sessions");
   const forked = SessionManager.forkFrom(sourceFile, targetCwd, targetDir, { id: "forked-session" });
   assert.equal(forked.getSessionId(), "forked-session");
@@ -164,7 +164,7 @@ test("open(), forkFrom(), findById() and list() share the JSONL header contract"
 });
 
 test("createBranchedSession() rewrites the manager onto a file holding only the selected path", () => {
-  const cwd = tempDir("dg-piagent-rebranch-");
+  const cwd = tempDir("pi-agent-dev-rebranch-");
   const sessionDir = join(cwd, "sessions");
   const manager = SessionManager.create(cwd, sessionDir, { id: "branched-source" });
   const first = manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
@@ -185,7 +185,7 @@ test("createBranchedSession() rewrites the manager onto a file holding only the 
 });
 
 test("SessionManager.inMemory(cwd, options, entries) restores the leaf and model context", () => {
-  const cwd = tempDir("dg-piagent-restore-");
+  const cwd = tempDir("pi-agent-dev-restore-");
   const original = SessionManager.inMemory(cwd);
   original.appendMessage({ role: "user", content: "one", timestamp: Date.now() });
   original.appendMessage({ role: "user", content: "two", timestamp: Date.now() });
@@ -248,8 +248,8 @@ test("defaultTools resolves plain names as a replacement and +/- entries as modi
 });
 
 test("a project defaultTools list with only modifiers changes the inherited selection", () => {
-  const cwd = tempDir("dg-piagent-tools-cwd-");
-  const agentDir = tempDir("dg-piagent-tools-agent-");
+  const cwd = tempDir("pi-agent-dev-tools-cwd-");
+  const agentDir = tempDir("pi-agent-dev-tools-agent-");
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["read"] }));
   mkdirSync(join(cwd, ".pi"), { recursive: true });
   writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ defaultTools: ["+grep"] }));
@@ -260,8 +260,8 @@ test("a project defaultTools list with only modifiers changes the inherited sele
 });
 
 test("create() merges global then project settings; project writes throw when untrusted", async () => {
-  const cwd = tempDir("dg-piagent-settings-cwd-");
-  const agentDir = tempDir("dg-piagent-settings-agent-");
+  const cwd = tempDir("pi-agent-dev-settings-cwd-");
+  const agentDir = tempDir("pi-agent-dev-settings-agent-");
   writeFileSync(
     join(agentDir, "settings.json"),
     JSON.stringify({ defaultModel: "global-model", compaction: { enabled: false }, cacheWarming: "streaming" }),
@@ -289,8 +289,8 @@ test("create() merges global then project settings; project writes throw when un
 });
 
 test("file-backed setters write only the changed fields to the global settings file", async () => {
-  const cwd = tempDir("dg-piagent-write-cwd-");
-  const agentDir = tempDir("dg-piagent-write-agent-");
+  const cwd = tempDir("pi-agent-dev-write-cwd-");
+  const agentDir = tempDir("pi-agent-dev-write-agent-");
   const settingsPath = join(agentDir, "settings.json");
   writeFileSync(settingsPath, JSON.stringify({ defaultModel: "keep", retry: { maxRetries: 7, baseDelayMs: 1234 }, theme: "dark" }));
   const settings = SettingsManager.create(cwd, agentDir);
@@ -314,8 +314,8 @@ test("file-backed setters write only the changed fields to the global settings f
 });
 
 test("cacheWarming and defaultProjectTrust read the global layer only", () => {
-  const cwd = tempDir("dg-piagent-global-only-");
-  const agentDir = tempDir("dg-piagent-global-only-agent-");
+  const cwd = tempDir("pi-agent-dev-global-only-");
+  const agentDir = tempDir("pi-agent-dev-global-only-agent-");
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "streaming", defaultProjectTrust: "never" }));
   mkdirSync(join(cwd, ".pi"), { recursive: true });
   writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ cacheWarming: "off", defaultProjectTrust: "always" }));
@@ -337,8 +337,8 @@ test("applyOverrides() changes the effective settings and is lost after the next
 });
 
 test("reload() re-reads files and setProjectTrusted() loads or drops the project layer", async () => {
-  const cwd = tempDir("dg-piagent-reload-");
-  const agentDir = tempDir("dg-piagent-reload-agent-");
+  const cwd = tempDir("pi-agent-dev-reload-");
+  const agentDir = tempDir("pi-agent-dev-reload-agent-");
   const globalPath = join(agentDir, "settings.json");
   writeFileSync(globalPath, JSON.stringify({ defaultModel: "one" }));
   mkdirSync(join(cwd, ".pi"), { recursive: true });
@@ -371,8 +371,8 @@ test("an invalid compaction token value throws when the getter resolves it", () 
 });
 
 test("a malformed project settings file is reported but still allows global writes", async () => {
-  const cwd = tempDir("dg-piagent-bad-project-");
-  const agentDir = tempDir("dg-piagent-bad-project-agent-");
+  const cwd = tempDir("pi-agent-dev-bad-project-");
+  const agentDir = tempDir("pi-agent-dev-bad-project-agent-");
   mkdirSync(join(cwd, ".pi"), { recursive: true });
   writeFileSync(join(cwd, ".pi", "settings.json"), "{ not json");
   const settings = SettingsManager.create(cwd, agentDir);
@@ -385,8 +385,8 @@ test("a malformed project settings file is reported but still allows global writ
 });
 
 test("a malformed settings file is reported through drainErrors() and is not overwritten by setters", async () => {
-  const cwd = tempDir("dg-piagent-bad-");
-  const agentDir = tempDir("dg-piagent-bad-agent-");
+  const cwd = tempDir("pi-agent-dev-bad-");
+  const agentDir = tempDir("pi-agent-dev-bad-agent-");
   const settingsPath = join(agentDir, "settings.json");
   writeFileSync(settingsPath, "{ not json");
   const settings = SettingsManager.create(cwd, agentDir);
